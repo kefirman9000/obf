@@ -73,6 +73,8 @@ def strat_signal(name, p, n, params, tf=1, x=None):
     if spec.get("hlv"):
         return spec["fn"](series, n // tf if tf > 1 else n, params,
                           tail_extra(p, x, tf, spec.get("keep", LOOKBACK)))
+    if spec.get("vix"):  # reads the VIX at the bar's time (the times travel with the highs/lows/volumes)
+        return spec["fn"](series, n // tf if tf > 1 else n, params, x)
     return spec["fn"](series, n // tf if tf > 1 else n, params)
 
 
@@ -1223,6 +1225,127 @@ def sig_range_scalp(p, n, a, x=None):
         return "sell"
 
 
+# ---- the VIX, nearly live: what the "VIX swing" strategy reads ----
+# Alpaca has no feed for the VIX index itself. Two readings stand in, each kept per New York day on disk:
+#   "spy":   SPY's ~30-day at-the-money implied volatility, from live quotes on 4 contracts every few seconds while the
+#            market is open (the same thing the VIX measures, on SPY instead of the S&P 500 index), in VIX points
+#   "yahoo": the VIX itself from Yahoo Finance (an unofficial source: 1-minute closes, and the latest quote every ~15 s)
+VIX_SOURCES = ("spy", "yahoo")
+VIX_FAST_EVERY = 5         # seconds between "spy" readings
+VIX_STALE = {"spy": 90, "yahoo": 150}  # a reading older than this (seconds) before the moment asked about doesn't count
+VIX_SWING_TICKERS = ("SPY", "QQQ")  # what "VIX swing" bots trade: the market the VIX measures
+_VIX = {}                  # (source, day) -> [[times], [values]], oldest first
+_VIX_SAVED = {}            # (source, day) -> when it was last written to disk
+_VIX_LOCK = threading.Lock()
+
+
+def _vix_path(src, day):
+    return os.path.join(HOME_DIR, "cache", f"vix-{src}-{day}.json")
+
+
+def vix_day(src, day):
+    """[[times], [values]] for one source on one New York day (YYYY-MM-DD), loaded from disk the first time."""
+    k = (src, day)
+    d = _VIX.get(k)
+    if d is None:
+        raw = load_json(_vix_path(src, day), None)
+        d = [[], []]
+        if isinstance(raw, dict) and len(raw.get("t") or []) == len(raw.get("v") or []):
+            d = [[float(x) for x in raw["t"]], [float(x) for x in raw["v"]]]
+        _VIX[k] = d
+    return d
+
+
+def vix_add(src, points, save_every=30.0):
+    """Merges (time, value) readings into their days (a time already there is overwritten) and saves each day that
+    changed at most every save_every seconds (0 = now)."""
+    days = {}
+    for ts, val in points:
+        if val and val > 0:
+            days.setdefault(ny_date(ts).isoformat(), []).append((float(ts), float(val)))
+    with _VIX_LOCK:
+        for day, pts in days.items():
+            k = (src, day)
+            cur = vix_day(src, day)
+            if cur[0] and all(t > cur[0][-1] for t, _ in pts):  # the usual case: newer readings
+                t_, v_ = list(cur[0]), list(cur[1])
+                for t, val in sorted(pts):
+                    t_.append(t)
+                    v_.append(val)
+            else:
+                m = dict(zip(cur[0], cur[1]))
+                m.update(pts)
+                t_ = sorted(m)
+                v_ = [m[t] for t in t_]
+            _VIX[k] = [t_, v_]  # (swapped in whole: readers on other threads see the old or the new list, never half)
+            if time.time() - _VIX_SAVED.get(k, 0) >= save_every:
+                _VIX_SAVED[k] = time.time()
+                try:
+                    save_json(_vix_path(src, day), {"t": t_, "v": v_})
+                except Exception:
+                    pass
+
+
+def vix_flush():
+    """Writes every day held in memory to disk (on exit)."""
+    for (src, day), d in list(_VIX.items()):
+        if d[0]:
+            try:
+                save_json(_vix_path(src, day), {"t": d[0], "v": d[1]})
+            except Exception:
+                pass
+
+
+def vix_reading(ts, src):
+    """(time, value) of the newest reading of one source at or before ts, if it's fresh enough; else None."""
+    t_, v_ = vix_day(src, ny_date(ts).isoformat())
+    i = bisect.bisect_right(t_, ts) - 1
+    if i < 0 or ts - t_[i] > VIX_STALE[src]:
+        return None
+    return t_[i], v_[i]
+
+
+def vix_move(ts, secs, src=None):
+    """% change of the VIX over the secs seconds before ts -> (change %, value now, source) or None. Both ends come
+    from the same source: SPY's implied volatility when it has readings then, else Yahoo's VIX."""
+    for s_ in ((src,) if src else VIX_SOURCES):
+        a = vix_reading(ts, s_)
+        b = vix_reading(ts - secs, s_) if a else None
+        if a and b and b[1] > 0 and a[0] > b[0]:
+            return (a[1] / b[1] - 1) * 100, a[1], s_
+    return None
+
+
+def vix_now(max_age=120):
+    """The latest VIX reading of each source -> {source: (time, value)} (only fresh ones)."""
+    now = time.time()
+    out = {}
+    for s_ in VIX_SOURCES:
+        r = vix_reading(now, s_)
+        if r and now - r[0] <= max_age:
+            out[s_] = r
+    return out
+
+
+def sig_vix_swing(p, n, a, x=None):
+    """VIX swing: watches the VIX second by second. A jump of thr % or more within secs seconds is fear arriving
+    (sell: puts); a drop as fast is fear leaving (buy: calls). Its bots trade SPY and QQQ only."""
+    t = (x or {}).get("t")
+    if not t or not len(t):
+        return None
+    ts = t[-1]
+    now = time.time()
+    if 0 <= now - ts < 120:  # live: the forming candle is being looked at now, not when it opened
+        ts = now
+    r = vix_move(ts, max(5, int(a["secs"])))
+    if not r:
+        return None
+    if r[0] >= a["thr"]:
+        return "sell"
+    if r[0] <= -a["thr"]:
+        return "buy"
+
+
 def sig_quick_flip(p, n, a):
     """Quick flip: a run of closes all in one direction adding up to at least thr %. Jumps on the run."""
     k = int(a["run"])
@@ -1282,6 +1405,8 @@ STRATS = {
                         bounds={"n": (8, 60), "edge": (0.05, 0.35), "maxw": (0.08, 1.5)}),
     "Quick flip": dict(fn=sig_quick_flip, params={"run": 3, "thr": 0.06}, keep=20, scalp=True,
                        bounds={"run": (2, 6), "thr": (0.02, 0.5)}),
+    "VIX swing": dict(fn=sig_vix_swing, params={"secs": 60, "thr": 2.0}, vix=True, keep=5, only=VIX_SWING_TICKERS,
+                      bounds={"secs": (10, 900), "thr": (0.5, 8.0)}),
 }
 
 
@@ -1436,6 +1561,115 @@ def ivx_from_chain(rows, S, now=None):
     near = sorted((r for r in rows if r["exp"] == exp), key=lambda r: abs(r["K"] - S))[:4]
     ivs = [float(r["iv"]) for r in near if 0.01 < float(r["iv"]) < 3]
     return sum(ivs) / len(ivs) if ivs else None
+
+
+_VIX_PICK = {}  # the 4 SPY contracts the fast reading watches: {at, S, exp, rows: [(symbol, K, type)]}
+
+
+def vix_pick(now=None, S=None):
+    """Chooses the contracts for the fast VIX reading: SPY's expiry closest to 30 days out, the call and the put at
+    the two strikes closest to the price. -> True when it has them."""
+    now = now or time.time()
+    S = S or (spot_many(["SPY"]) or {}).get("SPY")
+    if not S:
+        return False
+    d0 = datetime.fromtimestamp(now)
+    rows = option_chain("SPY", (d0 + timedelta(days=20)).strftime("%Y-%m-%d"), (d0 + timedelta(days=45)).strftime("%Y-%m-%d"),
+                        None, S * 0.98, S * 1.02)
+    rows = [r for r in rows if r["exp"] - now > 7 * 86400]
+    if not rows:
+        return False
+    exp = min({r["exp"] for r in rows}, key=lambda e: abs((e - now) / 86400 - 30))
+    ks = sorted({r["K"] for r in rows if r["exp"] == exp}, key=lambda k: abs(k - S))[:2]
+    pick = [(r["symbol"], r["K"], r["type"]) for r in rows if r["exp"] == exp and r["K"] in ks]
+    if len(pick) < 4:
+        return False
+    _VIX_PICK.clear()
+    _VIX_PICK.update(at=now, S=S, exp=exp, rows=pick)
+    ivx = ivx_from_chain(rows, S, now)
+    if ivx:  # (the minute-by-minute reading the scalpers' volatility gate uses gets one too)
+        ivx_add(now, ivx)
+    return True
+
+
+def vix_from_quotes(q, now=None):
+    """SPY's implied volatility in VIX points from live bid/ask quotes on the picked contracts: the price comes from
+    the call and put at each strike (put-call parity), so one request is enough. None when the quotes can't say."""
+    now = now or time.time()
+    if not _VIX_PICK.get("rows"):
+        return None
+    T = (_VIX_PICK["exp"] - now) / (365 * 86400)
+    if T <= 0:
+        return None
+    mids = {}
+    for sym, K, typ in _VIX_PICK["rows"]:
+        b, a = (q.get(sym) or (0, 0, 0))[:2]
+        if b <= 0 or a <= 0 or a < b or (a - b) / ((a + b) / 2) > 0.2:  # no quote, or too wide to trust
+            return None
+        mids[(K, typ)] = (a + b) / 2
+    S_ = [mids[(K, "call")] - mids[(K, "put")] + K * math.exp(-RATE * T)
+          for K in {k for k, _ in mids} if (K, "call") in mids and (K, "put") in mids]
+    if not S_:
+        return None
+    S = sum(S_) / len(S_)
+    ivs = [implied_vol(m, S, K, T, typ) for (K, typ), m in mids.items()]
+    ivs = [x for x in ivs if x and 0.03 < x < 3]
+    if len(ivs) < 3:
+        return None
+    _VIX_PICK["S_now"] = S
+    return round(sum(ivs) / len(ivs) * 100, 3)
+
+
+def vix_fast_tick(now=None):
+    """One fast reading of SPY's implied volatility (re-picks the contracts every 20 minutes, or when SPY has moved
+    more than 1% from where they were picked). -> the reading or None."""
+    now = now or time.time()
+    p = _VIX_PICK
+    if (not p.get("rows") or now - p.get("at", 0) > 1200
+            or (p.get("S_now") and abs(p["S_now"] / p["S"] - 1) > 0.01)):
+        if not vix_pick(now):
+            return None
+    v = vix_from_quotes(option_quotes([r[0] for r in _VIX_PICK["rows"]]), now)
+    if v:
+        vix_add("spy", [(now, v)])
+    return v
+
+
+YAHOO_VIX = "https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX"
+
+
+def yahoo_vix(period1=None, period2=None):
+    """The VIX from Yahoo Finance (unofficial): 1-minute closes between two times, or today's plus the latest quote.
+    -> [(time, value)] (empty when Yahoo can't be reached or answers in a way it didn't before)."""
+    q = "interval=1m&includePrePost=false" + (f"&period1={int(period1)}&period2={int(period2)}" if period1 else "&range=1d")
+    try:
+        d = json.loads(http_get(f"{YAHOO_VIX}?{q}", timeout=10))
+        r = d["chart"]["result"][0]
+        ts, cl = r.get("timestamp") or [], ((r.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+        out = [(float(t) + 60, float(c)) for t, c in zip(ts, cl) if c]  # (a 1-minute close is known when the minute ends)
+        m = r.get("meta") or {}
+        if not period1 and m.get("regularMarketPrice") and m.get("regularMarketTime"):
+            out.append((float(m["regularMarketTime"]), float(m["regularMarketPrice"])))
+        return sorted(out)
+    except Exception:
+        return []
+
+
+def yahoo_vix_history(days):
+    """Fills in Yahoo's 1-minute VIX for these New York days (YYYY-MM-DD; Yahoo keeps about the last 30) when they
+    aren't on disk yet, so VIX swing bots can replay and be judged on recent history. -> days filled"""
+    done = 0
+    today = ny_date(time.time()).isoformat()
+    for day in sorted(set(days)):
+        if day == today or vix_day("yahoo", day)[0]:
+            continue
+        d0 = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        pts = yahoo_vix(d0.timestamp(), (d0 + timedelta(days=1)).timestamp())
+        pts = [x for x in pts if ny_date(x[0]).isoformat() == day]
+        if pts:
+            vix_add("yahoo", pts, save_every=0)
+            done += 1
+    return done
 
 
 def vol_regime(closes, extra, c):
@@ -1670,6 +1904,7 @@ DEFAULT_SETTINGS = {
     "layers": True,              # bots can evolve extra rule layers: a confirming strategy, an exit strategy, a sizing rule
     "ctx_tickers": ["SPY", "VIXY", "TLT", "MSFT"],  # market context: watched (never traded); VIXY stands in for the VIX
     "ctx_studies": True,         # bots can evolve studies on the context tickers (VIX up = careful with calls...)
+    "vix_live": True,            # read the VIX every few seconds (SPY's implied volatility) plus Yahoo's VIX: VIX swing bots
     "htf_studies": True,         # bots can evolve a slower-timeframe study (the bigger trend) that must agree before buying
     "lead_study": True,          # bots can evolve a "market leads" study: SPY's recent move votes on other tickers
     "time_habits": True,         # bots can learn to skip the opening / closing rush (never-rules graded in hindsight)
@@ -2991,7 +3226,7 @@ def school_study(closes, extra, genes, since=None, stop=None, progress=None, ove
         for gi, (name, params, tf) in enumerate(gl):
             if stop and stop():
                 raise TrainingStopped()
-            hlv = STRATS[name].get("hlv")
+            hlv = STRATS[name].get("hlv") or STRATS[name].get("vix")  # (VIX swing reads the bar times)
             for i in range(start, last + 1):
                 n = i + 1
                 if n % tf:
@@ -3238,7 +3473,7 @@ def overlord_now(closes, extra, genes):
             cum[j] = cum[j - 1] + (abs(P[j] / a - 1) if a else 0.0)
         gsig = []
         for name, params, tf in gl:
-            hlv = STRATS[name].get("hlv")
+            hlv = STRATS[name].get("hlv") or STRATS[name].get("vix")  # (VIX swing reads the bar times)
             win = max(int(round(OL_RECENT / bm)), tf)
             ev = []
             for j in range(i - win + 1, i + 1):
@@ -3754,6 +3989,8 @@ def bot_step(v, closes, n, coins, extra=None):
                 reason = "a coin flip (control bot)" if s else ""
             else:
                 s = strat_signal(v.name, closes[c], n, v.params, v.tf, (extra or {}).get(c))
+                if s and STRATS[v.name].get("only") and c not in STRATS[v.name]["only"]:
+                    s = None  # (VIX swing bots trade SPY and QQQ only)
                 reason = f"{v.name} said {s}" if s else ""
             conf = 1.0
             L = v.layers
@@ -4279,14 +4516,14 @@ class Tournament(FarmMixin):
                 v = self._new(cl["name"], dict(cl["params"]), cl.get("tf", 1), cl.get("risk"), cl.get("traits"))
                 v.classic = cl["title"]
                 self.vars.append(v)
-        for name in WILDCARD_STRATS:
+        for name in self.strat_pool():
             p = dict((params or {}).get(name) or STRATS[name]["params"])
             self.vars.append(self._new(name, p))
-        for name in WILDCARD_STRATS:  # a slower-paced copy of each, so different speeds compete from the start
+        for name in self.strat_pool():  # a slower-paced copy of each, so different speeds compete from the start
             p = dict((params or {}).get(name) or STRATS[name]["params"])
             self.vars.append(self._new(name, p, tf=10 if self.o.get("long_holds", True) else 3))
         while len(self.vars) < min(self.cap, 24):  # a bigger, more varied field from the start
-            name = self.rng.choice(WILDCARD_STRATS)
+            name = self.rng.choice(self.strat_pool())
             self.vars.append(self._new(name, self._rand_params(name), tf=self.rng.choice(TIMEFRAMES),
                                        risk=self.rand_risk(), traits=self.rand_traits(), vetoes=self.rand_vetoes(),
                                        layers=self.rand_layers()))
@@ -4392,7 +4629,7 @@ class Tournament(FarmMixin):
             if not cands:
                 return None
             self._remove(cands[0], "made room for a kamikaze")
-        name = self.rng.choice(WILDCARD_STRATS)
+        name = self.rng.choice(self.strat_pool())
         vt, ly = self.trial_rules()
         v = self._new(name, self._rand_params(name), self.rng.choice((1, 2, 3, 5)), None, dict(kami=1), vt, ly)
         self._register(v, [], "kamikaze")
@@ -4872,14 +5109,24 @@ class Tournament(FarmMixin):
             vt["closing"] = self.rng.randint(45, 90)
         return vt
 
+    def strat_pool(self):
+        """The strategies this farm can use: all of them, but VIX swing only when it trades SPY or QQQ (the only
+        tickers its bots trade)."""
+        return [nm for nm in WILDCARD_STRATS if not STRATS[nm].get("only")
+                or any(c in STRATS[nm]["only"] for c in (getattr(self, "coins", None) or []))]
+
     def strat_weights(self, names):
         """How often each instinct hatches as a random egg: by how its trades have gone on this farm (40+ trades:
         better average, more eggs; never below a third of an even share, never over 2.5x), so what works gets tried
         more while everything keeps a chance to come back."""
+        pool = set(self.strat_pool())
         if not self.o.get("lessons", True):
-            return [1.0] * len(names)
+            return [1.0 if nm in pool else 0.0 for nm in names]
         out = []
         for nm in names:
+            if nm not in pool:  # (VIX swing on a farm without SPY or QQQ)
+                out.append(0.0)
+                continue
             n_, avg, _ = self._lesson("strat:" + nm)
             out.append(1.0 if n_ < LESSON_MIN else min(2.5, max(0.33, 1 + avg / 10)))
         return out
@@ -5146,7 +5393,7 @@ class Tournament(FarmMixin):
         return self.lesson_traits(clean_traits(t))
 
     def _rand_sub(self, avoid=None):
-        name = self.rng.choice([n for n in WILDCARD_STRATS if n != avoid] or WILDCARD_STRATS)
+        name = self.rng.choice([n for n in self.strat_pool() if n != avoid] or self.strat_pool())
         return dict(name=name, params=self._rand_params(name))
 
 
@@ -6243,7 +6490,7 @@ class Tournament(FarmMixin):
             elif v:
                 v.hs_src = hg["name"]
             return v
-        pool = [n for n in WILDCARD_STRATS if n != avoid] or list(WILDCARD_STRATS)
+        pool = [n for n in self.strat_pool() if n != avoid] or self.strat_pool()
         name = self.rng.choices(pool, weights=self.strat_weights(pool))[0]
         p = self._rand_params(name)
         if len(self.vars) >= self.cap:

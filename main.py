@@ -256,6 +256,8 @@ SETTING_GROUPS = [
         ("ctx_studies", "Market context: bots can grow studies on the tickers below (e.g. VIX jumping = no new calls)", bool),
         ("ctx_tickers", "Tickers the bots WATCH but never trade, separated by commas (VIXY stands in for the VIX index, "
                         "which isn't in the free data feed)", "tickers"),
+        ("vix_live", "Watch the VIX every few seconds (SPY's options, with Yahoo's VIX as a cross-check): what VIX swing bots "
+                     "trade on (SPY and QQQ only)", bool),
         ("vetoes", "Never-rules: things a bot refuses to do, each graded in hindsight", bool),
         ("adapt_exits", "Adaptive stops: wider in wild markets, tighter in calm ones (off by default: Free roam's "
                         "tests leaned against it; it keeps testing it)", bool),
@@ -419,9 +421,11 @@ STRAT_LABELS = {
     "MA ribbon": "Trend ribbon",
     "Volume breakout": "Volume breakout", "VWAP snap-back": "VWAP snap-back", "ATR channel": "Range channel (ATR)",
     "Micro pullback": "Scalp: micro pullback", "Volume burst": "Scalp: volume burst", "VWAP reclaim": "Scalp: VWAP reclaim",
-    "Range scalp": "Scalp: range edges", "Quick flip": "Scalp: quick flip",
+    "Range scalp": "Scalp: range edges", "Quick flip": "Scalp: quick flip", "VIX swing": "VIX swing",
 }
 STRAT_TIPS = {
+    "VIX swing": "Watches the VIX second by second: buys puts when it jumps fast (fear arriving) and calls when it drops as "
+                 "fast (fear leaving). Trades SPY and QQQ only, so it needs at least one of them among the farm's tickers.",
     "SMA crossover": "Buys when the short-term price trend crosses above the long-term trend, sells when it crosses below.",
     "RSI": "Buys after a coin has dropped a lot (looks oversold), sells after it has jumped a lot (looks overbought).",
     "Momentum": "Buys coins that are rising quickly and sells coins that are falling quickly.",
@@ -463,7 +467,7 @@ PARAM_NAMES = {"fast": "short average", "slow": "long average", "period": "lookb
                "signal": "signal smoothing", "min_gap": "smallest gap %", "trend": "trend lookback",
                "vmult": "volume x normal", "m": "range multiple", "mid": "middle average", "smooth": "smoothing",
                "pull": "pullback bars", "vmin": "volume needed x normal", "edge": "edge of the box",
-               "maxw": "widest box %", "run": "closes in a row"}
+               "maxw": "widest box %", "run": "closes in a row", "secs": "seconds watched"}
 REASON_TEXT = {"bot-test": "bot's own test trade", "signal": "strategy signal", "stop-loss": "safety stop", "take-profit": "locked in profit",
                "manual": "you sold by hand", "add-on": "adding to a winning strategy's position",
                "trailing-stop": "trailing stop (fell from its high)", "manual buy": "you bought by hand",
@@ -1148,6 +1152,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         except Exception:
             E.note_error("on_close")
         self.save_state()
+        E.vix_flush()
         if self.tray is not None:
             self.tray.stop()
         self._gone = True
@@ -1787,6 +1792,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         self.build_doctor_button(header)
         self.root.after(60000, self.rotate_tick)  # ticker rotation, once a day while the farm runs
         self.root.after(180000, self.school_tick)  # Signal school: grades the farm's signals on the session's own candles
+        threading.Thread(target=self._vix_loop, daemon=True).start()  # the VIX every few seconds (VIX swing bots)
         Tip(self.ess_btn, "Essentials only: switches off everything that downloads extra history or works the disk in "
                           "the background (Free roam, Auto camp, the Slow farm, the Scalp lab, background exams, the economic "
                           "calendar refresh, weekly backups). Normal trading and its prices keep running.")
@@ -9837,6 +9843,15 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         for w in self.ctx_box.winfo_children():
             w.destroy()
         self.ctx_labels = {}
+        if self.settings.get("vix_live", True):
+            row = tk.Frame(self.ctx_box, bg=CARD)
+            row.pack(fill="x")
+            tk.Label(row, text="VIX (live)", bg=CARD, fg=TEXT, font=("", 9, "bold"), width=11, anchor="w").pack(side="left")
+            self.vix_label = tk.Label(row, text="-", bg=CARD, fg=MUTED, font=("", 9), anchor="w")
+            self.vix_label.pack(side="left")
+            Tip(row, "Read every few seconds while the market is open. SPY: the implied volatility of SPY's ~30-day options "
+                     "(what the VIX measures, from live quotes; it sits a point or two under the VIX). Yahoo: the VIX itself, "
+                     "from Yahoo Finance as a cross-check. The change is over the last minute.")
         syms = [x for x in (self.settings.get("ctx_tickers") or []) if E.valid_coin(x)]
         if not syms:
             tk.Label(self.ctx_box, text="None. Click Edit to add some (VIXY, SPY, TLT...).", bg=CARD, fg=MUTED,
@@ -9850,7 +9865,28 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             l.pack(side="left")
             self.ctx_labels[sym] = l
 
+    def vix_text(self):
+        """'SPY 15.82 +1.2%  ·  Yahoo 17.10' from the latest VIX readings, or None."""
+        now, parts, ch = time.time(), [], None
+        for src, lab in (("spy", "SPY"), ("yahoo", "Yahoo")):
+            r = E.vix_now().get(src)
+            if not r:
+                continue
+            m = E.vix_move(now, 60, src)
+            if m and ch is None:
+                ch = m[0]
+            parts.append(f"{lab} {r[1]:.2f}" + (f" {m[0]:+.1f}%" if m else ""))
+        return ("  ·  ".join(parts), ch) if parts else None
+
     def ctx_card_refresh(self):
+        l = getattr(self, "vix_label", None)
+        if l is not None:
+            try:
+                vt = self.vix_text()
+                l.config(text=vt[0] if vt else "- (market closed)",
+                         fg=MUTED if not vt or vt[1] is None else RED if vt[1] >= 1 else GREEN if vt[1] <= -1 else TEXT)
+            except tk.TclError:
+                pass
         for sym, l in getattr(self, "ctx_labels", {}).items():
             q = self.ctx_hist.get(sym) or self.hist.get(sym)
             px = self.last.get(sym) or (q[-1] if q else None)
@@ -14678,6 +14714,48 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         iv = E.ivx_from_chain(rows, S)
         if iv:
             E.ivx_add(time.time(), iv)
+
+    def _vix_days(self):
+        """The past New York days the farm's history covers (Yahoo keeps 1-minute VIX for about 30)."""
+        t0 = [float(x["t"][0]) for x in (getattr(self, "hx", None) or {}).values() if isinstance(x, dict) and x.get("t")]
+        if not t0:
+            return []
+        now = time.time()
+        start = max(min(t0), now - 29 * 86400)
+        out, d = [], start
+        while d < now:
+            if datetime.fromtimestamp(d).weekday() < 5:
+                out.append(E.ny_date(d).isoformat())
+            d += 86400
+        return out
+
+    def _vix_loop(self):
+        """Every few seconds while the market is open: SPY's implied volatility from live option quotes (one request),
+        Yahoo's VIX about every 15 seconds, and once an hour Yahoo's 1-minute VIX for the past days the farm's history
+        covers (so VIX swing bots can replay them). Off with the setting; the history waits while Essentials only is on."""
+        last_y = last_h = last_err = 0.0
+        while not getattr(self, "_gone", False):
+            time.sleep(E.VIX_FAST_EVERY)
+            if not self.settings.get("vix_live", True):
+                continue
+            now = time.time()
+            try:
+                if now - last_h > 3600 and not self.cfg.get("essentials"):
+                    last_h = now
+                    E.yahoo_vix_history(self._vix_days())
+                if not (E.market_hours(now) and datetime.now().weekday() < 5):
+                    continue
+                if self.client:
+                    E.vix_fast_tick(now)
+                if now - last_y >= 15:
+                    last_y = now
+                    pts = E.yahoo_vix()
+                    if pts:
+                        E.vix_add("yahoo", pts)
+            except Exception:
+                if now - last_err > 600:  # (a network blip every 5 seconds would fill the error log)
+                    last_err = now
+                    E.note_error("_vix_loop")
 
     def _scan_loop(self):
         while True:
