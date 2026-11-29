@@ -57,9 +57,9 @@ def test_a_restarted_farm_still_knows_its_prices():
     t2 = E.Tournament(t.coins, 1000.0, 0.006, 0.1, 24, cap=30)
     assert t2.restore(json.loads(json.dumps(t.to_state())))
     assert t2.last_px == t.last_px and t2.last_px
-    v2 = next(v for v in t2.vars for q in v.sim.pos.values() if q > 0)
-    c = next(c for c, q in v2.sim.pos.items() if q > 0)
-    assert v2.sim.value_of(c, t2.last_px[c]) > 0  # an open contract is worth something, not $0
+    # open contracts are worth something, not $0 (the test market's contracts have expired by the restored farm's clock,
+    # so only the ones in the money still are: which bot holds those depends on which bots the farm started with)
+    assert any(v2.sim.value_of(c, t2.last_px[c]) > 0 for v2 in t2.vars for c, q in v2.sim.pos.items() if q > 0)
 
 
 def test_a_restarted_farm_values_its_contracts_the_same():
