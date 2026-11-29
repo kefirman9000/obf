@@ -96,3 +96,17 @@ def test_a_graduate_already_on_the_farm_isnt_added_again():
     b = t.add_variant(g["name"], {"n": 17, "k": 1.08}, closes, 1.0, note="camp", origin="training camp",
                       risk=g["risk"], traits=g["traits"])
     assert b is not None  # a different bot still joins
+
+
+def test_a_coin_flip_book_saved_before_the_fix_starts_its_farm_side_over():
+    t, closes = _farm(n=400)
+    t.control_book["farm"].extend([50.0] * 30)
+    t.control_book["flip"].extend([-5.0] * 30)
+    st = t.to_state()
+    old = dict(st)
+    old.pop("control_v")  # (what 1.49.0 saved: the farm's side full of replayed trades)
+    t2 = E.Tournament(list(t.coins), 10000.0, 0.006, 0.1, 24, opts=t.o, cap=30)
+    assert t2.restore(old)
+    assert list(t2.control_book["farm"]) == [] and len(t2.control_book["flip"]) >= 30
+    t3 = E.Tournament(list(t.coins), 10000.0, 0.006, 0.1, 24, opts=t.o, cap=30)
+    assert t3.restore(st) and len(t3.control_book["farm"]) >= 30  # saved since: kept

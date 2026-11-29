@@ -4287,6 +4287,7 @@ CONTROL_N = 6          # coin-flip bots per farm
 CONTROL_OPEN = 1 / 30  # chance a coin-flip bot opens a contract on a ticker at each of its decisions while flat there
 CONTROL_CLOSE = 1 / 45  # chance its "signal" says close at each decision while holding (its exits work as well)
 CONTROL_LIFE = 600     # decisions before a coin-flip bot is re-hatched from a fresh farm bot (it follows the farm)
+CONTROL_V = 2  # the coin-flip book's format: 2 = replays kept out of the farm's side
 TWIN_CHECKED = ("training camp", "free roam")  # bots that join from these aren't added when an exact copy is on the farm
 CONTROL_KEEP = 600     # recent finished trades kept on each side of the comparison
 CONTROL_MIN = 30       # finished trades on each side before the comparison says anything
@@ -6542,6 +6543,7 @@ class Tournament(FarmMixin):
                     instincts={k: list(x) for k, x in self.instincts.items()}, instinct_best=dict(self.instinct_best),
                     trial_book=getattr(self, "trial_book", {}),
                     control_book={k: list(x) for k, x in getattr(self, "control_book", {}).items()},
+                    control_v=CONTROL_V,
                     hold_curve=list(getattr(self, "hold_curve", []))[-(self.W * 10 + 2):], bots=bots,
                     lineage={str(k): v for k, v in lineage.items()})
 
@@ -6645,6 +6647,10 @@ class Tournament(FarmMixin):
         self.instinct_best = {k: g for k, g in (st.get("instinct_best") or {}).items() if isinstance(g, dict)}
         self.trial_book = {k: list(x) for k, x in (st.get("trial_book") or {}).items()}
         cb = st.get("control_book") or {}
+        if int(st.get("control_v") or 0) < CONTROL_V:
+            # saved before 1.49.2: the farm's side was mostly replayed history (600 trades, 75% won in the 11/29 report,
+            # while the bots' real trades won 33%), and those would take ~600 new trades to age out. Start it over.
+            cb = dict(cb, farm=[])
         self.control_book = {k: deque([float(y) for y in (cb.get(k) or [])][-CONTROL_KEEP:], maxlen=CONTROL_KEEP)
                              for k in ("farm", "flip")}
         hc = st.get("hold_curve") or [1.0]

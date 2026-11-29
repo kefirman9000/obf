@@ -10,7 +10,7 @@
 
 
 
-## 1.49.2
+## 1.49.3
 - **VIX swing, a new strategy that watches the VIX every few seconds.** Alpaca has no feed for the VIX index, so the
   app reads it two ways while the market is open: SPY's ~30-day at-the-money implied volatility from live quotes on 4
   contracts every 5 seconds (what the VIX measures; one request each time, the price comes from the quotes by put-call
@@ -22,6 +22,12 @@
   training camps and exams on them can't test these bots.
 - The Home card's market context shows both readings and their last-minute change. Settings: "Watch the VIX every few
   seconds" (on).
+
+## 1.49.2
+- **The coin-flip check starts the farm's side over** when the farm was saved by an older version. Its last 600
+  trades were mostly replayed history (75% won in the 11/29 report, while the bots' real trades won 33%), and they'd
+  have taken about 600 new trades to age out. The coin flips' side is kept.
+- Includes 1.49.1 (never released: its release stopped on a test that only failed on weekends).
 
 ## 1.49.1
 From the 11/28 report:
