@@ -10,6 +10,12 @@
 
 
 
+## 1.49.2
+- **The coin-flip check starts the farm's side over** when the farm was saved by an older version. Its last 600
+  trades were mostly replayed history (75% won in the 11/29 report, while the bots' real trades won 33%), and they'd
+  have taken about 600 new trades to age out. The coin flips' side is kept.
+- Includes 1.49.1 (never released: its release stopped on a test that only failed on weekends).
+
 ## 1.49.1
 From the 11/28 report:
 - **The coin-flip check no longer counts replayed history.** A bot joining the farm replays recent prices to get a
