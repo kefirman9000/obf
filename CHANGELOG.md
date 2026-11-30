@@ -11,6 +11,19 @@
 
 
 ## 1.50.0
+From the 11/30 report:
+- **Fix: a contract bought before the market's volatility was known jumped in price when it became known.** Bots
+  price a contract with the market's implied volatility when it's known, and with volatility measured from recent
+  candles when it isn't (a ticker that just rotated in, say). Implied runs about twice measured, so the moment a new
+  ticker's quotes arrived, every contract bought on it minutes earlier was re-priced at 2-3x what it cost: paper
+  "wins" that only existed in the switch. In the 11/30 report the farm's side of the coin-flip check was 94% winners
+  at +51% a typical trade (the bots' usual is a third won at -5%), right after T and XLE rotated in. A held contract
+  now keeps the kind of volatility it was bought on. The coin-flip check's farm side starts over once more (the coin
+  flips' side is kept).
+- **Legends aren't announced over and over.** The Legends hall keeps the best 60; a new legend too weak to make it was
+  trimmed at once, then "joined the Legends" again at the next sweep (the same three every 10 minutes).
+- **The overlord's hours count everything it has seen.** Its scorecard halves old results now and then (recent ones
+  count most), and its hours were read from that, so 93,566 examples showed as 8,391 hours.
 - **The Overlord has its own tab.** It sits in Learning next to Overview, and a gold strip at the top of Home shows
   what it's doing and opens it in one click. The tab shows its verdict (learning / no skill yet / knows something),
   how far it has learned (hours toward the 200 its skill needs), its skill on calls and puts, a chart of its skill

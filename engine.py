@@ -2246,10 +2246,16 @@ class OptionSim(Sim):
         self.real_fills = self.est_fills = 0  # fills priced from real option history vs estimated
 
     def _vol(self, c, closes=None, times=None):
+        o = self.opt.get(c) if self.pos.get(c, 0) > 0 else None
+        if o and o.get("vol") and not o.get("iv") and IV_HINT.get(c):
+            # held, and bought on measured volatility (the market's wasn't known yet: a ticker that just rotated in,
+            # say), and now the market's is known: keep judging it on measured volatility. Implied ran about twice
+            # measured (XLF 0.31 vs 0.16 on 11/20), so switching sources re-priced a contract bought minutes earlier at
+            # two or three times what it cost: a "win" that only existed in the switch. (The reverse case is below.)
+            return self.vol_src.get(c) or o["vol"]
         iv = IV_HINT.get(c)
         if iv:
             return iv
-        o = self.opt.get(c) if self.pos.get(c, 0) > 0 else None
         if o and o.get("iv") and o.get("vol"):
             # held, and bought at the market's implied volatility, which isn't known right now (after a restart, say):
             # keep judging it at that volatility. Measured volatility runs lower, so its time-decay and volatility-
@@ -2397,7 +2403,9 @@ class OptionSim(Sim):
         T = max(0.0, o["exp"] - self.now) / YEAR
         # the market's own (implied) volatility when it's known; otherwise the one the contract was bought with. Measured
         # volatility from a few candles (right after a restart, say) could reprice it to a fake gain or loss in a minute.
-        vol = IV_HINT.get(c) or o.get("vol") or self._vol(c)
+        # A contract bought on measured volatility (the market's wasn't known yet: a ticker that just rotated in) keeps
+        # it: switching to implied (about twice measured) re-priced it at 2-3x what it cost, a paper "win" (11/30 report)
+        vol = (IV_HINT.get(c) if o.get("iv") or not o.get("vol") else None) or o.get("vol") or self._vol(c)
         return bs_price(S, o["K"], T, strike_vol(c, o["K"], S, vol), o["type"]) * CONTRACT
 
     def _count_fill(self, o):
@@ -3185,7 +3193,7 @@ def merge_overlord(examples):
     for e in examples or []:
         overlord_learn(e[2], e[3], e[4])
     if examples:
-        hrs = int(_ol_model("b")["brier"][0] * OL_STRIDE / OL_H)
+        hrs = int(_ol_model("b")["n"] * OL_STRIDE / OL_H)  # (all it has seen: its scorecard fades, this doesn't)
         if not OVERLORD_HIST or hrs - OVERLORD_HIST[-1][1] >= OL_HIST_STEP:
             OVERLORD_HIST.append([round(time.time()), hrs, _ol_raw_skill("b"), _ol_raw_skill("s")])
             del OVERLORD_HIST[:-OL_HIST_MAX]
@@ -3278,7 +3286,7 @@ def overlord_status():
     for side, label in (("b", "calls"), ("s", "puts")):
         m = _ol_model(side)
         lw = sorted(((k[5:], x) for k, x in m["w"].items() if k.startswith("lean:")), key=lambda kx: -abs(kx[1]))
-        out[label] = dict(examples=int(m["n"]), hours=int(m["brier"][0] * OL_STRIDE / OL_H),
+        out[label] = dict(examples=int(m["n"]), hours=int(m["n"] * OL_STRIDE / OL_H),
                           paid=round(m["wins"] / m["n"], 3) if m["n"] else None,
                           skill=None if overlord_skill(side) is None else round(overlord_skill(side), 4),
                           listens=[(k, round(x, 3)) for k, x in lw[:6]],
@@ -4134,7 +4142,7 @@ CONTROL_N = 6          # coin-flip bots per farm
 CONTROL_OPEN = 1 / 30  # chance a coin-flip bot opens a contract on a ticker at each of its decisions while flat there
 CONTROL_CLOSE = 1 / 45  # chance its "signal" says close at each decision while holding (its exits work as well)
 CONTROL_LIFE = 600     # decisions before a coin-flip bot is re-hatched from a fresh farm bot (it follows the farm)
-CONTROL_V = 2  # the coin-flip book's format: 2 = replays kept out of the farm's side
+CONTROL_V = 3  # the coin-flip book's format: 2 = replays kept out of the farm's side, 3 = no volatility-switch wins
 TWIN_CHECKED = ("training camp", "free roam")  # bots that join from these aren't added when an exact copy is on the farm
 CONTROL_KEEP = 600     # recent finished trades kept on each side of the comparison
 CONTROL_MIN = 30       # finished trades on each side before the comparison says anything
@@ -5038,14 +5046,17 @@ class Tournament(FarmMixin):
                     continue  # the same genes are already a legend (an egg of it, or brought back)
                 d = self._legend_record(x, why)
                 book.append(d)
-                new.append(d["nickname"])
-                self.events.append(f"Legend: {d['nickname']} ({x.label}) joined the Legends: {why}")
+                new.append((d, x.label, why))
             if d is not None and why_left:
                 d.update(alive=False, left=time.time(), why_left=why_left)
         book.sort(key=lambda d: -d.get("score", 0))
         # keep the best 60; a living legend that slips out simply re-earns its place later
         del book[LEGENDS_MAX:]
-        return new
+        kept = {id(d) for d in book}
+        new = [(d, lab, why) for d, lab, why in new if id(d) in kept]  # (one that didn't make the 60 isn't announced:
+        for d, lab, why in new:                                            # in the 11/30 report the same three were
+            self.events.append(f"Legend: {d['nickname']} ({lab}) joined the Legends: {why}")  # "new" every 10 min)
+        return [d["nickname"] for d, _, _ in new]
 
     def legend_genes(self):
         """Genes for a new egg from the Legends (tweaked a little, now and then crossed with another legend's
@@ -6498,6 +6509,8 @@ class Tournament(FarmMixin):
         self.trial_book = {k: list(x) for k, x in (st.get("trial_book") or {}).items()}
         cb = st.get("control_book") or {}
         if int(st.get("control_v") or 0) < CONTROL_V:
+            # (1.50: and again, once: contracts bought on measured volatility were re-priced at the market's implied
+            # volatility the moment it became known, a paper "win" of 50-150%; the 11/30 report's farm side was 94% won)
             # saved before 1.49.2: the farm's side was mostly replayed history (600 trades, 75% won in the 11/29 report,
             # while the bots' real trades won 33%), and those would take ~600 new trades to age out. Start it over.
             cb = dict(cb, farm=[])
