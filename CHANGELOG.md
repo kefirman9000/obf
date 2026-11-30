@@ -10,6 +10,35 @@
 
 
 
+## 1.50.0
+From the 11/30 report:
+- **Fix: a contract bought before the market's volatility was known jumped in price when it became known.** Bots
+  price a contract with the market's implied volatility when it's known, and with volatility measured from recent
+  candles when it isn't (a ticker that just rotated in, say). Implied runs about twice measured, so the moment a new
+  ticker's quotes arrived, every contract bought on it minutes earlier was re-priced at 2-3x what it cost: paper
+  "wins" that only existed in the switch. In the 11/30 report the farm's side of the coin-flip check was 94% winners
+  at +51% a typical trade (the bots' usual is a third won at -5%), right after T and XLE rotated in. A held contract
+  now keeps the kind of volatility it was bought on. The coin-flip check's farm side starts over once more (the coin
+  flips' side is kept).
+- **Legends aren't announced over and over.** The Legends hall keeps the best 60; a new legend too weak to make it was
+  trimmed at once, then "joined the Legends" again at the next sweep (the same three every 10 minutes).
+- **The overlord's hours count everything it has seen.** Its scorecard halves old results now and then (recent ones
+  count most), and its hours were read from that, so 93,566 examples showed as 8,391 hours.
+- **The Overlord has its own tab.** It sits in Learning next to Overview, and a gold strip at the top of Home shows
+  what it's doing and opens it in one click. The tab shows its verdict (learning / no skill yet / knows something),
+  how far it has learned (hours toward the 200 its skill needs), its skill on calls and puts, a chart of its skill
+  as it learns, its read on each ticker right now (the chance a contract bought now pays for itself in an hour,
+  against how often that usually happens), which kinds of bot it listens to and what else it weighs (time of day,
+  how wild the stock is, which way it's going, how many strategies agree). A Learning switch is right there.
+- **Save, export and import overlords.** Save the current one under a name (with a note), keep as many as you like
+  (Saved overlords: use one, export it, delete it), export one to a file and import someone else's. An overlord
+  only knows kinds of bot, not tickers or particular bots, so one trained on one farm works on another. Loading,
+  importing or starting a new one always saves the current one first, and files that aren't overlords (or are
+  damaged) are refused without touching yours. It keeps its record (its skill as it learned) wherever it goes.
+- **Fix: bots joining the farm were dropped again minutes later.** A bot that joins with a replayed history
+  (training-camp graduates, hindsight, legend and mined eggs) looked a full window "old" the moment it arrived; if
+  the replay didn't score it, the next bot to join dropped it to make room. In the 11/26 report 47 of 60 camp
+  graduates went that way, most at the very next camp. They now get a full window of live decisions first.
 ## 1.49.2
 - **The coin-flip check starts the farm's side over** when the farm was saved by an older version. Its last 600
   trades were mostly replayed history (75% won in the 11/29 report, while the bots' real trades won 33%), and they'd
