@@ -4350,6 +4350,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             return
         self.empty_board.place_forget()
         hofk = self.hof_keys()
+        hofr = {E.key_ref(k) for k in hofk}
         for r in self.tourn.board():
             sc = "-" if r["score"] is None else f"{r['score'] * 100:+.1f}%"
             cons = "-" if r["cons"] is None else f"{int(r['cons'] * 100)}%"
@@ -4366,7 +4367,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             elif r["status"] == "active" and r.get("exam") == "passed":
                 status += " \u2713 exams"
             lf = r["life"]
-            in_hof = r["v"].key() in hofk
+            in_hof = r["v"].key() in hofk or getattr(r["v"], "hof_ref", None) in hofr
             star = "\u2605 " if in_hof else ""
             tags = (STATUS_TAG.get(r["status"], "learning"),) + (("hof",) if in_hof else ())
             self.board.insert("", "end", iid=str(id(r["v"])), tags=tags, values=(
@@ -6193,7 +6194,8 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         if not self.settings.get("shadow_live", True) or not self.tourn:
             return
         hofk = self.hof_keys()
-        members = [v for v in self.tourn.vars if v.key() in hofk]
+        hofr = {E.key_ref(k) for k in hofk}
+        members = [v for v in self.tourn.vars if v.key() in hofk or getattr(v, "hof_ref", None) in hofr]
         if self.shadow_live is None:
             fee, slip = E.cost_model(self.settings)
             self.shadow_live = E.Sim(self.start_cash, fee, self.settings["trade_pct"] / 100,
@@ -10742,6 +10744,8 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             new = E.induct(entries, self.version) if to_hof else 0
             for v in cands:
                 v.inducted = True  # remembered so it is only saved once
+                if to_hof:
+                    v.hof_ref = E.key_ref(v.key())
                 lf = self.tourn.life(v)
                 where = "the Hall of Fame" if to_hof else "your Bot Library (promote it to the Hall of Fame if you trust it)"
                 msg = (f"Long-term winner: {E.bot_nickname(v.key())} ({friendly_label(v.name, v.params, v.tf, self.session_bar)}) "
@@ -12105,12 +12109,13 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         self.grid.bind("<B1-Motion>", self._grid_drag)
         self.grid.bind("<ButtonRelease-1>", self._grid_drop)
         for btn in ("<Button-3>", "<Button-2>"):
-            self.grid.bind(btn, lambda e: (lambda card: self.bot_menu(e, card[4]) if card else None)(self._grid_at(e)))
+            self.grid.bind(btn, self._grid_right)
         self.grid.bind("<Leave>", lambda e: setattr(self, "grid_hover", None))
         for ev, d in (("<Button-4>", -1), ("<Button-5>", 1)):
             self.grid.bind(ev, lambda e, d=d: self.grid.yview_scroll(d, "units"))
         self.grid.bind("<MouseWheel>", lambda e: self.grid.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         self.grid_cards, self.grid_hover, self.beasts_seen = [], None, set()
+        self._grid_hof = {}
         self._grid_paint_chips()
         self.root.after(300, self.animate_all)
 
@@ -12231,7 +12236,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                 continue
             r, tier = data, extra
             v, lf = r["v"], r["life"]
-            saved = ("\u2605 HoF" if v.key() in hofk else "") + (" \u25c9 Library" if v.key() in lib else "")
+            saved = ("\u2605 HoF" if self._hof_hit(v, hofk) else "") + (" \u25c9 Library" if v.key() in lib else "")
             t.insert("", "end", iid=str(id(v)), tags=(STATUS_TAG.get(r["status"], "learning"),), values=(
                 names[tier], E.bot_nickname(v.key()), friendly_label(v.name, v.params, v.tf, self.session_bar),
                 STATUS_TEXT.get(r["status"], r["status"]), pct_txt(r["score"]), pct_txt(r.get("edge")),
@@ -12305,6 +12310,11 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             tiers = [(r, t) for r, t in tiers if q in self._search_text(r)]
         if f == "Hall of Fame":
             live = {r["v"].key(): r for r in rows}
+            refs = {E.key_ref(E.bot_key(b)): E.bot_key(b) for b in hof}
+            for r in rows:  # (a bot that tuned itself since it went in: still its card's live bot)
+                k_ = refs.get(getattr(r["v"], "hof_ref", None))
+                if k_ is not None:
+                    live.setdefault(k_, r)
             return [("hof", b, live.get(E.bot_key(b))) for b in hof
                     if not q or q in (E.bot_nickname(E.bot_key(b)) + " " + b["name"] + " "
                                       + STRAT_LABELS.get(b["name"], "")).lower()]
@@ -12405,6 +12415,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         self._grid_paint_chips()
         c.delete("card")
         self.grid_cards = []
+        self._grid_hof = {}
         awake = self.running and self.seeded
         gc = self.grid_counts
         self.grid_sum.config(text=(f"\u25d2 {gc['Eggs']} eggs   \u25b2 {gc['Rising']} rising   "
@@ -12456,6 +12467,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             if kind == "hof":
                 self._hof_card(c, x, y, cw, ch, data, extra)
                 self.grid_cards.append((x, y, x + cw, y + ch, extra["v"] if extra else None, "hof", "hof", data["name"]))
+                self._grid_hof[(x, y)] = data  # (its right-click menu works on the entry, on the farm or not)
                 continue
             r, t = data, extra
             v, lf = r["v"], r["life"]
@@ -12489,7 +12501,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                 c.create_oval(x + 14, y + 14, x + port - 10, y + port - 10, fill=pc, outline="", tags="card")
                 c.create_text((x + 2 + port) / 2, (y + 2 + port) / 2, tags="card", fill="white", font=("", 13, "bold"),
                               text="".join(w[0] for w in nick.split()[:2]) if t != "egg" else "...")
-            star = "★ " if v.key() in hofk else ""
+            star = "★ " if self._hof_hit(v, hofk) else ""
             ball = " ◉" if v.key() in caught else ""
             tx = x + port + 8
             c.create_text(tx, y + 40, anchor="w", text=star + nick + ball, fill=gold if t == "beast" else TEXT,
@@ -12671,6 +12683,19 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         if bb:
             bg = self.round_rect(c, bb[0] - 8, bb[1] - 3, bb[2] + 8, bb[3] + 3, 8, fill=BG, outline=color, width=2, tags="anim")
             c.tag_lower(bg, t)
+
+    def _grid_right(self, e):
+        """Right-click on the farm grid: a bot's menu, or for a Hall of Fame card the saved bot's (remove it, add it to
+        the farm...), which works whether or not the bot is on the farm now. Before, a Hall of Fame card whose bot
+        wasn't on the farm (or had tuned itself since) had no menu at all, so it couldn't be removed from there."""
+        card = self._grid_at(e)
+        if not card:
+            return
+        if card[6] == "hof":
+            b = getattr(self, "_grid_hof", {}).get((card[0], card[1]))
+            if b is not None:
+                return self.entry_menu(e, [b], "hof")
+        self.bot_menu(e, card[4])
 
     def _grid_at(self, e):
         x, y = self.grid.canvasx(e.x), self.grid.canvasy(e.y)
@@ -15429,7 +15454,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                 side = v.log[-1][2]
                 c.create_text(x0 + size / 2, y - 9, text="$" if side == "sell" else "+", fill=GREEN if side == "buy" else amber,
                               font=("", 9, "bold"))
-            if v.key() in hofk:
+            if self._hof_hit(v, hofk):
                 c.create_text(x0 + size - 1, y + 5, text="★", fill="#f59e0b", font=("", 8))
             sel = self.board.selection()
             if sel and sel[0] == str(id(v)):
@@ -15469,6 +15494,22 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
 
     def hof_keys(self):
         return {E.bot_key(b) for b in self.hof()}
+
+    def hof_keys_of(self, v):
+        """The Hall of Fame entries that are this farm bot: its identity now, or the one it went in with (a bot that
+        tuned its own exits since has a new identity, and its entry has the old one). -> [keys]"""
+        refs = {E.key_ref(k): k for k in self.hof_keys()}
+        out = [refs[r] for r in (E.key_ref(v.key()), getattr(v, "hof_ref", None)) if r in refs]
+        return list(dict.fromkeys(out))
+
+    def in_hof(self, v):
+        return bool(self.hof_keys_of(v))
+
+    @staticmethod
+    def _hof_hit(v, hofk):
+        """Is this farm bot in the Hall of Fame (hofk = its keys)? Its identity now, or the one it went in with."""
+        return v.key() in hofk or (getattr(v, "hof_ref", None) is not None
+                                   and getattr(v, "hof_ref", None) in {E.key_ref(k) for k in hofk})
 
     # ---------------- Bot Collection ----------------
     def catch_rows(self, rows, source):
@@ -15573,6 +15614,8 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         entries = E.export_bots(rows, self.version, note="picked by you")["bots"]
         self.catch_rows(entries, "hall of fame")  # Hall of Fame bots are always in the Library too
         E.induct(entries, self.version)
+        for r in rows:
+            r["v"].hof_ref = E.key_ref(r["v"].key())  # (so it still finds its entry after tuning itself)
         self.write(f"\u2605 Added {', '.join(E.bot_nickname(r['v'].key()) for r in rows)} to the Hall of Fame.", "good")
         self.after_hof_change()
 
@@ -15647,7 +15690,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         chosen = self.selected_variants() or [v]
         many = len(chosen) > 1
         name = f"{len(chosen)} bots" if many else E.bot_nickname(v.key())
-        in_hof = v.key() in self.hof_keys()
+        in_hof = self.in_hof(v)
         in_lib = v.key() in self.library_keys()
         m = self._menu()
         m.add_command(label=name, state="disabled")
@@ -15660,7 +15703,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         m.add_command(label="\u25c9 Save to Library" if not in_lib or many else "\u25c9 Update in Library",
                       command=lambda: self.catch_rows([r for r in self.tourn.board() if r["v"] in chosen], "right-click"))
         if in_hof and not many:
-            m.add_command(label="\u2715 Remove from Hall of Fame", command=lambda: self.demote_keys([v.key()], E.bot_nickname(v.key())))
+            m.add_command(label="\u2715 Remove from Hall of Fame", command=lambda: self.demote_keys(self.hof_keys_of(v), E.bot_nickname(v.key())))
         else:
             m.add_command(label="\u2605 Add to Hall of Fame", command=lambda: self.promote_variants(chosen))
         m.add_command(label="Add to my team", command=lambda: self._team_from_variants(chosen))
@@ -16323,6 +16366,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                                            tf=b.get("tf", 1), risk=b.get("risk"), traits=b.get("traits"), vetoes=b.get("vetoes"), layers=b.get("layers"), origin="hall of fame")
                 if v:
                     v.inducted, n = True, n + 1
+                    v.hof_ref = E.key_ref(E.bot_key(b))
             self.flush_events()
             self.refresh_board()
             self.write(f"Added {n} Hall of Fame bots to this run." if n else "Those bots are already competing.")
@@ -16334,12 +16378,15 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             snap = self.lib_snapshot()
             E.remove_from_hof([E.bot_key(b) for b in sel])
             fill()
+            self.update_team_label()
+            self.refresh_board()  # (the farm's stars and Hall of Fame cards follow at once)
             self.offer_undo(f"Removed {len(sel)} bots from the Hall of Fame.", snap)
         b = ttk.Frame(w, padding=10)
         b.pack(fill="x")
         ttk.Button(b, text="Export...", style="Accent.TButton", command=export).pack(side="left")
         ttk.Button(b, text="Add to this run", command=add_run).pack(side="left", padx=6)
-        ttk.Button(b, text="Remove", command=remove).pack(side="left")
+        ttk.Button(b, text="\u2715 Remove from Hall of Fame", command=remove).pack(side="left")
+        t.bind("<Delete>", lambda e: remove())  # (the Delete key works too)
         ttk.Button(b, text="Catch", command=lambda: self.catch_rows(chosen(), "hall of fame")).pack(side="left", padx=(6, 0))
         ttk.Button(b, text="Refresh", command=fill).pack(side="left", padx=6)
         ttk.Button(b, text="Close", command=w.destroy).pack(side="right")

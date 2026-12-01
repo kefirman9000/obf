@@ -4278,6 +4278,7 @@ class Variant:
         self.classic = ""        # name of the famous strategy it is (silver egg), or "" 
         self.live_n = 0          # decisions made on prices that came in after the bot was created
         self.live_gate = False   # joined a running farm with a replayed history (see Tournament.young)
+        self.hof_ref = None      # the identity it went into the Hall of Fame with (key_ref), when it did
         self.live_eq0 = None     # its equity when it started trading live (after any replay)
         self.log = deque(maxlen=300)  # (decision number, coin, side, price) of this bot's own trades, for charts
         self.best_tr = self.worst_tr = None  # its best and worst finished trade, % of what it paid
@@ -4310,6 +4311,12 @@ class Variant:
                              tuple(sorted(self.risk.items())), tuple(sorted(self.traits.items())),
                              tuple(sorted(self.vetoes.items())), json.dumps(self.layers, sort_keys=True))
         return k
+
+
+def key_ref(k):
+    """A bot's identity (bot_key) as a plain string: kept with a farm bot that went into the Hall of Fame, so it still
+    finds its entry after it tunes its own exits (which gives it a new identity)."""
+    return json.dumps(k)
 
 
 def bot_key(d):
@@ -6426,7 +6433,7 @@ class Tournament(FarmMixin):
     # ---- saving and restoring the whole farm, so it carries on where it left off ----
     _VFIELDS = ("name", "params", "tf", "risk", "traits", "size_mult", "uid", "parents", "gen", "origin", "royal",
                 "classic", "inducted", "strikes", "born_px", "age", "ntrades", "wins", "losses", "win_steps", "streak",
-                "peak", "maxdd", "mood_gain", "mood_n", "live_n", "live_gate", "live_eq0", "hi", "since", "entries", "sold_at",
+                "peak", "maxdd", "mood_gain", "mood_n", "live_n", "live_gate", "hof_ref", "live_eq0", "hi", "since", "entries", "sold_at",
                 "fee_guard", "rt_cost", "vetoes", "veto_stats", "lost_at", "power", "live_high", "layers", "layer_stats",
                 "conf_last", "coin_pl", "twin", "island", "entry_flags", "swing_ref", "mut_kinds", "credited",
                 "backtests", "own_review", "roam_scan", "exams", "cond_gain", "cond_n", "hs_src", "mine_src", "legend_src", "trade_pcts", "best_pl", "windfalls", "habits", "replayed")
