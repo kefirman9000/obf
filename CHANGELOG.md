@@ -10,6 +10,23 @@
 
 
 
+## 1.50.1
+From the 12/01 report:
+- **Fix: the farm grew past its size (100 to 447 bots).** 1.50.0 gave bots that join with a replayed history
+  (training-camp graduates and others) a window of live decisions before they could be dropped. Overnight, with the
+  market closed, nobody makes a live decision, so auto training camps kept adding graduates that could never be
+  dropped: 399 of the 447 were graduates with no live decision at all. Now only the newest joiners, up to 40% of the
+  farm's size, wait for their live window; older ones can make room as before. An overfull farm trims itself back to
+  its size at the next evolve (bots that never traded go first; proven bots and veterans are kept).
+- **Fix: the opening's quotes re-priced every held contract.** Option quotes right after the 9:30 open are wide and
+  stale, so the implied volatility read from them can be far off: on 11/30 XLF read 0.33 at 9:35 (0.18 on Friday,
+  0.25 later that day) and PFE 0.41 (0.25). Every contract held over the weekend was re-priced at 2-3x though the
+  stocks hadn't moved (XLF was a little lower), and bots sold them at 9:35, as their profit targets came back, for
+  +300% to +1,100% on paper: that day's bot trades were 84% "winners" at +40% a typical trade. Now a ticker's known
+  implied volatility is kept for the first 20 minutes after the open, each update moves it at most -20%/+25%, and the
+  readings' median is used, so one odd quote can't move it. (1.50.0's fix for contracts bought before the market's
+  volatility was known stays; this was the bigger cause.)
+
 ## 1.50.0
 From the 11/30 report:
 - **Fix: a contract bought before the market's volatility was known jumped in price when it became known.** Bots

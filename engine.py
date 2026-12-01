@@ -1910,6 +1910,33 @@ IV_HINT = {}              # underlying -> implied volatility from the live optio
 IV_KEEP_S = 4 * 86400     # how long a saved implied volatility still prices contracts after a restart: past a long
 #                           weekend (Friday's close to Tuesday's open is 89.5 hours). It was 20 hours, so a restart over
 #                           the weekend priced Monday's open with measured volatility until the first quote came in
+
+
+IV_OPEN_WAIT = 20   # minutes after the 9:30 open when a ticker's known implied volatility isn't replaced
+IV_STEP = (0.8, 1.25)  # how far one update may move it (down, up), as a share of the last value
+
+
+def set_iv(c, ivs, now=None):
+    """Takes the market's implied volatility for ticker c from near-the-money contracts' readings. The median, so one
+    odd quote can't move it; kept as it was for the first IV_OPEN_WAIT minutes after the open, and otherwise moved at
+    most -20%/+25% per update. Quotes right after the open are wide and stale: on 11/30 XLF read 0.33 at 9:35 (0.18 on
+    Friday, 0.25 later that day), PFE 0.41 (0.25), and every contract held over the weekend was re-priced at 2-3x,
+    though the stocks hadn't moved: bots sold them at 9:35 for +300% to +1,100% on paper. -> the value kept, or None."""
+    vals = sorted(float(x) for x in ivs or [] if x is not None and 0.01 < float(x) < 5)
+    if not vals:
+        return IV_HINT.get(c)
+    k = len(vals)
+    new = vals[k // 2] if k % 2 else (vals[k // 2 - 1] + vals[k // 2]) / 2
+    old = IV_HINT.get(c)
+    if old:
+        m_ = 390 - minutes_to_close(now or time.time())
+        if 0 <= m_ < IV_OPEN_WAIT:
+            return old  # (the opening's quotes: keep what was known)
+        new = min(max(new, old * IV_STEP[0]), old * IV_STEP[1])
+    IV_HINT[c] = new
+    return new
+
+
 _VOL_CACHE = {}
 SKEW_FIT = {}             # underlying -> [down, up, when]: the volatility smile measured on the live option chain
 SKEW_DEFAULT = (2.5, 0.8)  # a typical stock's smile, until its own chain is read
@@ -5689,7 +5716,25 @@ class Tournament(FarmMixin):
         if self.score(v) is not None:
             return False
         w = self.window_for(v.tf)
-        return v.age < w or (bool(getattr(v, "live_gate", False)) and int(getattr(v, "live_n", 0) or 0) < w)
+        if v.age < w:
+            return True
+        if not getattr(v, "live_gate", False) or int(getattr(v, "live_n", 0) or 0) >= w:
+            return False
+        return id(v) in self._gated_young()
+
+    def _gated_young(self):
+        """The joiners still waiting for their live window that count as young: only the newest, up to the nursery's
+        share of the farm (40% of its size). Overnight, with the market closed, nobody makes a live decision, and in
+        the 12/01 report auto training camps kept adding graduates that could never be dropped: the farm grew from
+        100 to 447 bots, 399 of them graduates with no live decision at all."""
+        key = (self.n, len(self.vars), self.serial, self.cap)
+        if getattr(self, "_gy_key", None) == key:
+            return self._gy
+        g = [v for v in self.vars if getattr(v, "live_gate", False) and v.age >= self.window_for(v.tf)
+             and int(getattr(v, "live_n", 0) or 0) < self.window_for(v.tf) and self.score(v) is None]
+        g.sort(key=lambda v: -int(getattr(v, "uid", 0) or 0))  # newest first
+        self._gy_key, self._gy = key, {id(v) for v in g[:max(1, int(0.4 * self.cap))]}
+        return self._gy
 
     def score(self, v):
         te = scalp_record(v)
@@ -6060,6 +6105,8 @@ class Tournament(FarmMixin):
 
 
     def evolve(self, closes):
+        if len(self.vars) > self.cap + 2 and self.trim_to_cap():  # (an overfull farm comes back to its size)
+            self._rate()
         if self.drop_twins():
             self._rate()
         self.instinct_tick()
