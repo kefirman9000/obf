@@ -10,6 +10,17 @@
 
 
 
+## 1.50.2
+- **Remove bots from the Hall of Fame wherever they show.** Two things stopped it:
+  - A bot that tuned its own exits after it went in (bots do since 1.43) has a new identity, so its entry no longer
+    matched it: right-clicking it on the farm offered "Add to Hall of Fame" again (adding a second copy) instead of
+    "Remove". Bots now remember the identity they went in with, so Remove finds the entry, and the scoreboard's star
+    and the Hall of Fame cards follow them too.
+  - Hall of Fame cards on the farm grid had no right-click menu when the bot wasn't on the farm (or had tuned
+    itself). They now have the saved bot's menu: Remove from Hall of Fame, add it to the farm, see its rules.
+  - In the Hall of Fame window the button now says "Remove from Hall of Fame", the Delete key works too, and the
+    farm's stars update at once. Undo is offered for 15 seconds, as before.
+
 ## 1.50.1
 From the 12/01 report:
 - **Fix: the farm grew past its size (100 to 447 bots).** 1.50.0 gave bots that join with a replayed history
