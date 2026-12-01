@@ -5961,8 +5961,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                             near = [r for r in rows if r.get("iv") and abs(r["K"] / S - 1) < 0.03 and r["exp"] - time.time() > 2 * 86400]
                             if near:
                                 first = min(r["exp"] for r in near)
-                                ivs = [float(r["iv"]) for r in near if r["exp"] == first]
-                                E.IV_HINT[c] = sum(ivs) / len(ivs)
+                                E.set_iv(c, [r["iv"] for r in near if r["exp"] == first])
                                 self.remember_iv(c)
                         seen[c] = time.time()
                     except Exception:
@@ -8845,8 +8844,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             cand = [r for r in rows if r.get("iv") and r["exp"] - time.time() > 6 * 86400 and abs(r["K"] / S - 1) < 0.03]
             if cand:
                 first = min(r["exp"] for r in cand)
-                ivs = [float(r["iv"]) for r in cand if r["exp"] == first]
-                E.IV_HINT[c] = sum(ivs) / len(ivs)
+                E.set_iv(c, [r["iv"] for r in cand if r["exp"] == first])
                 self.remember_iv(c)
         self.opt_fill()
 

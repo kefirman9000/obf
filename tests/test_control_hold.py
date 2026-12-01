@@ -144,3 +144,29 @@ def test_a_bot_that_joins_with_a_replayed_history_gets_its_live_window(monkeypat
     assert grad not in [v for v, _ in t.weakest()]  # so it's never the one dropped to make room
     grad.live_n = t.window_for(grad.tf)
     assert not t.young(grad) and grad in [v for v, _ in t.weakest()]  # a full live window later, it's judged like anyone
+
+
+def test_overnight_camp_graduates_cant_grow_the_farm_past_its_size():
+    t, closes = _farm(n=700)
+    cl = {c: E.View(closes[c], 700) for c in closes}
+    t.cap = len(t.vars)
+    for i in range(3 * t.cap):  # camps all night, market closed: no live decisions for anyone
+        t.add_variant("RSI", {"period": 5 + i % 25, "lo": 30, "hi": 70}, cl, 1.0, note="From the auto training camp:",
+                      tf=1 + i % 3, origin="training camp")
+    assert len(t.vars) <= t.cap  # (in the 12/01 report a farm of 100 had grown to 447)
+    gated = [v for v in t.vars if getattr(v, "live_gate", False) and t.young(v)]
+    assert 0 < len(gated) <= int(0.4 * t.cap)  # the newest graduates are still kept for their live window
+
+
+def test_an_overfull_farm_comes_back_to_its_size():
+    t, closes = _farm(n=700)
+    cl = {c: E.View(closes[c], 700) for c in closes}
+    cap = t.cap = len(t.vars)
+    for i in range(2 * cap):  # how 1.50.0 grew it: joiners appended past the size
+        v = t._new("RSI", {"period": 5 + i % 25, "lo": 30, "hi": 70}, 1, None, None, None, None)
+        t._register(v, [], "training camp")
+        v.age, v.live_gate, v.live_n = 10 ** 4, True, 0
+        t.vars.append(v)
+    assert len(t.vars) == 3 * cap
+    t.evolve(cl)
+    assert len(t.vars) <= cap + 3  # (the evolve that trims may hatch up to its usual few)
