@@ -5957,12 +5957,10 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                                               None, S * 0.8 if S else None, S * 1.2 if S else None)
                         E.learn_spreads(c, rows, S)
                         self.chain_cache[c] = (time.time(), rows)  # practice buys these real contracts at their real ask
-                        if S:
-                            near = [r for r in rows if r.get("iv") and abs(r["K"] / S - 1) < 0.03 and r["exp"] - time.time() > 2 * 86400]
-                            if near:
-                                first = min(r["exp"] for r in near)
-                                E.set_iv(c, [r["iv"] for r in near if r["exp"] == first])
-                                self.remember_iv(c)
+                        ivs = E.iv_readings(rows, S)  # (near the money, the nearest expiry a week or more out)
+                        if ivs:
+                            E.set_iv(c, ivs)
+                            self.remember_iv(c)
                         seen[c] = time.time()
                     except Exception:
                         E.note_error("work")
@@ -8841,10 +8839,9 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         # the live implied volatility (near the money, a week or more out) is what Practice prices use from now on
         if S:
             E.learn_spreads(c, rows, S)
-            cand = [r for r in rows if r.get("iv") and r["exp"] - time.time() > 6 * 86400 and abs(r["K"] / S - 1) < 0.03]
-            if cand:
-                first = min(r["exp"] for r in cand)
-                E.set_iv(c, [r["iv"] for r in cand if r["exp"] == first])
+            ivs = E.iv_readings(rows, S)
+            if ivs:
+                E.set_iv(c, ivs)
                 self.remember_iv(c)
         self.opt_fill()
 

@@ -1913,27 +1913,56 @@ IV_KEEP_S = 4 * 86400     # how long a saved implied volatility still prices con
 
 
 IV_OPEN_WAIT = 20   # minutes after the 9:30 open when a ticker's known implied volatility isn't replaced
-IV_STEP = (0.8, 1.25)  # how far one update may move it (down, up), as a share of the last value
+IV_STEP = (0.8, 1.25)  # how far it may move (down, up) in IV_STEP_S, as a share of the last value
+IV_STEP_S = 3600       # ...per hour, however many updates come in (it was per update: see set_iv)
+IV_SET_AT = {}         # underlying -> when set_iv last set it
+IV_MIN_DAYS = 7        # implied volatility is read from the nearest expiry at least this many days out (see iv_readings)
+
+
+def iv_readings(rows, S, now=None):
+    """The implied volatilities to price Practice contracts with, from an option chain: near the money (within 3%),
+    from the nearest expiry at least IV_MIN_DAYS out, like the contracts the bots hold (7+ days). The quote reader
+    took the nearest expiry past 2 days: on a Friday that's Monday's contract (one trading day, three calendar days:
+    IWM read 0.15 on 12/04) and on a Monday it's Wednesday's (IWM read 0.28+ on 12/07 as the stock slipped 1%), so
+    every weekend swung the volatility of 2-6 week contracts nearly 2x. -> list of readings (maybe empty)."""
+    now = now or time.time()
+    if not S:
+        return []
+    near = [r for r in rows or [] if r.get("iv") and abs(r["K"] / S - 1) < 0.03 and r["exp"] - now > IV_MIN_DAYS * 86400]
+    if not near:
+        return []
+    first = min(r["exp"] for r in near)
+    return [r["iv"] for r in near if r["exp"] == first]
 
 
 def set_iv(c, ivs, now=None):
     """Takes the market's implied volatility for ticker c from near-the-money contracts' readings. The median, so one
     odd quote can't move it; kept as it was for the first IV_OPEN_WAIT minutes after the open, and otherwise moved at
-    most -20%/+25% per update. Quotes right after the open are wide and stale: on 11/30 XLF read 0.33 at 9:35 (0.18 on
-    Friday, 0.25 later that day), PFE 0.41 (0.25), and every contract held over the weekend was re-priced at 2-3x,
-    though the stocks hadn't moved: bots sold them at 9:35 for +300% to +1,100% on paper. -> the value kept, or None."""
+    most -20%/+25% an hour. Quotes right after the open are wide and stale: on 11/30 XLF read 0.33 at 9:35 (0.18
+    on Friday, 0.25 later that day), PFE 0.41 (0.25), and every contract held over the weekend was re-priced at 2-3x,
+    though the stocks hadn't moved: bots sold them at 9:35 for +300% to +1,100% on paper. The limit was per update,
+    and two readers update it (the quote reader and the Options tab), so on 12/07 IWM went 0.145 -> 0.227 -> 0.283
+    (+25% three times) in under an hour and 6%-out calls sold for +130% to +223% while IWM fell 1%. Now the limit is an
+    hour's, shared out between the updates that come in. -> the value kept, or None."""
     vals = sorted(float(x) for x in ivs or [] if x is not None and 0.01 < float(x) < 5)
     if not vals:
         return IV_HINT.get(c)
     k = len(vals)
     new = vals[k // 2] if k % 2 else (vals[k // 2 - 1] + vals[k // 2]) / 2
+    t = now or time.time()
     old = IV_HINT.get(c)
     if old:
-        m_ = 390 - minutes_to_close(now or time.time())
+        m_ = 390 - minutes_to_close(t)
         if 0 <= m_ < IV_OPEN_WAIT:
             return old  # (the opening's quotes: keep what was known)
-        new = min(max(new, old * IV_STEP[0]), old * IV_STEP[1])
+        last = IV_SET_AT.get(c)
+        share = 1.0 if last is None else min(1.0, max(0.0, (t - last) / IV_STEP_S))
+        if share <= 0:
+            return old
+        lo, hi = 1 - (1 - IV_STEP[0]) * share, 1 + (IV_STEP[1] - 1) * share
+        new = min(max(new, old * lo), old * hi)
     IV_HINT[c] = new
+    IV_SET_AT[c] = t
     return new
 
 
@@ -4169,7 +4198,8 @@ CONTROL_N = 6          # coin-flip bots per farm
 CONTROL_OPEN = 1 / 30  # chance a coin-flip bot opens a contract on a ticker at each of its decisions while flat there
 CONTROL_CLOSE = 1 / 45  # chance its "signal" says close at each decision while holding (its exits work as well)
 CONTROL_LIFE = 600     # decisions before a coin-flip bot is re-hatched from a fresh farm bot (it follows the farm)
-CONTROL_V = 3  # the coin-flip book's format: 2 = replays kept out of the farm's side, 3 = no volatility-switch wins
+CONTROL_V = 4  # the coin-flip book's format: 2 = replays kept out of the farm's side, 3 = no volatility-switch wins,
+#                 4 = no wins from the opening's or the weekend's volatility readings (1.50.1, 1.50.2)
 TWIN_CHECKED = ("training camp", "free roam")  # bots that join from these aren't added when an exact copy is on the farm
 CONTROL_KEEP = 600     # recent finished trades kept on each side of the comparison
 CONTROL_MIN = 30       # finished trades on each side before the comparison says anything
@@ -6556,6 +6586,9 @@ class Tournament(FarmMixin):
         self.trial_book = {k: list(x) for k, x in (st.get("trial_book") or {}).items()}
         cb = st.get("control_book") or {}
         if int(st.get("control_v") or 0) < CONTROL_V:
+            # (1.50.2: and once more: 11/30's 9:35 sells, re-priced by the opening's quotes, and 12/07's IWM calls,
+            # re-priced as its volatility was stepped up 3 times in an hour, most likely kept the farm's side at 80% won and +8.4% a
+            # trade in the 12/08 report, while every bot trade since 12/01 won 51% at -1.5%)
             # (1.50: and again, once: contracts bought on measured volatility were re-priced at the market's implied
             # volatility the moment it became known, a paper "win" of 50-150%; the 11/30 report's farm side was 94% won)
             # saved before 1.49.2: the farm's side was mostly replayed history (600 trades, 75% won in the 11/29 report,

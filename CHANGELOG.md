@@ -10,6 +10,20 @@
 
 
 
+## 1.50.2
+From the 12/08 report:
+- **Fix: weekends swung the market's implied volatility nearly 2x.** The quote reader took a ticker's volatility from
+  the nearest expiry more than 2 days out: on a Friday that's Monday's contract (one trading day spread over three
+  calendar days: IWM read 0.15 on 12/04), on a Monday it's Wednesday's (IWM read 0.28+ on 12/07). The bots hold
+  contracts 1-6 weeks out, so those readings re-priced everything they held. Both readers (the quote reader and the
+  Options tab) now use the nearest expiry a week or more out.
+- **Fix: the volatility could still double within an hour.** 1.50.1 limited each update to -20%/+25%, but two readers
+  update it and the limits stacked: on 12/07 IWM went 0.145 -> 0.227 -> 0.283 by 10:31 while the stock fell 1%, and
+  6%-out IWM calls sold for +130% to +223% on paper (that's what made Thunder Tiger a BEAST). The limit is now
+  -20%/+25% an hour, shared out between however many updates come in.
+- **The coin-flip check starts the farm's side over once more.** It read 80% won at +8.4% a trade while every bot trade
+  since 12/01 won 51% at -1.5%: the volatility-jump "wins" were still in it. (The coin flips' side is kept.)
+
 ## 1.50.1
 From the 12/01 report:
 - **Fix: the farm grew past its size (100 to 447 bots).** 1.50.0 gave bots that join with a replayed history

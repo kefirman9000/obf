@@ -14,11 +14,14 @@ def _ny(h, m):
 
 @pytest.fixture(autouse=True)
 def _iv():
-    old = dict(E.IV_HINT)
+    old, at = dict(E.IV_HINT), dict(E.IV_SET_AT)
     E.IV_HINT.clear()
+    E.IV_SET_AT.clear()
     yield
     E.IV_HINT.clear()
     E.IV_HINT.update(old)
+    E.IV_SET_AT.clear()
+    E.IV_SET_AT.update(at)
 
 
 def test_the_openings_quotes_dont_replace_a_known_volatility():
@@ -30,11 +33,11 @@ def test_the_openings_quotes_dont_replace_a_known_volatility():
 
 def test_a_real_change_still_comes_through_in_a_few_updates():
     E.IV_HINT["XLF"] = 0.18
-    for _ in range(4):
-        E.set_iv("XLF", [0.40], now=_ny(11, 0))
+    for i in range(4):  # (1.50.2: the step is per hour, not per update)
+        E.set_iv("XLF", [0.40], now=_ny(10, 0) + i * E.IV_STEP_S)
     assert E.IV_HINT["XLF"] == pytest.approx(0.40)
-    for _ in range(6):
-        E.set_iv("XLF", [0.20], now=_ny(12, 0))
+    for i in range(6):
+        E.set_iv("XLF", [0.20], now=_ny(12, 30) + i * E.IV_STEP_S)
     assert E.IV_HINT["XLF"] == pytest.approx(0.20)
 
 
