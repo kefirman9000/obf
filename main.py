@@ -10863,7 +10863,7 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         if not self.live:  # "Both": a copy whose practice trade is gone (closed while the copy was on its way) is closed too
             for c in [k for k, m in getattr(self, "mirror", {}).items() if not m.get("pending") and self.pos.get(k, 0) <= 0]:
                 self.mirror_close(c, "sync")
-        stop, take, _ = self.account_stops()
+        stop, take, src = self.account_stops()
         trail = float(self.settings.get("trail_stop", 0) or 0) / 100
         for c, q in list(self.pos.items()):
             if q <= 0 or c in self.pending:
@@ -10890,7 +10890,8 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             rg = None if bid_val is None else bid_val / (self.cost[c] / q) - 1
             if sc:  # a scalp: the scalpers' own tight stop and target, and their time limit
                 if r <= -sc["sl"] / 100:
-                    self.sell(c, self.last.get(tick_of(c), 0), "stop-loss")
+                    if self._stop_ok(c, o, q, r, sc["sl"] / 100, f"the scalper's own {sc['sl']:g}% stop"):
+                        self.sell(c, self.last.get(tick_of(c), 0), "stop-loss")
                 elif rg is not None and rg >= sc["tp"] / 100:
                     self.sell(c, self.last.get(tick_of(c), 0), "take-profit")
                 elif time.time() - sc.get("at", time.time()) >= sc.get("mins", 10) * 60:
@@ -10899,11 +10900,57 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                     self.sell(c, self.last.get(tick_of(c), 0), "trailing-stop")
                 continue
             if stop > 0 and r <= -stop and (not E.opening_calm(time.time()) or r <= -E.deep_stop(stop * 100) / 100):
-                self.sell(c, self.last.get(tick_of(c), 0), "stop-loss")
+                whose = (f"the {stop * 100:.0f}% stop the winning bots learned (Settings: \"let the winning bots set "
+                         f"the Safety stop\"; yours is {self.settings['stop_loss']:g}%)"
+                         if src[0] == "bots" else f"your {stop * 100:g}% safety stop")
+                need = E.deep_stop(stop * 100) / 100 if E.opening_calm(time.time()) else stop
+                if self._stop_ok(c, o, q, r, need, whose):
+                    self.sell(c, self.last.get(tick_of(c), 0), "stop-loss")
             elif take > 0 and rg is not None and rg >= take:
                 self.sell(c, self.last.get(tick_of(c), 0), "take-profit")
             elif trail > 0 and bid_val is not None and bid_val <= self.high[c] * (1 - trail):
                 self.sell(c, self.last.get(tick_of(c), 0), "trailing-stop")
+
+    STUB_BID = 0.5        # a bid under half the quote's midpoint is a placeholder, not a real buyer
+    STUB_WAIT_MIN = 15    # how long a safety stop waits for a real bid before it sells anyway
+
+    def _stop_ok(self, c, o, qty, r, need, whose):
+        """Last look before a safety stop sells a real listed contract (12/19 report). Two things went wrong:
+        - the stop judged an estimated (model) price while the contract's quote was stale: NFLX 56P was 'stopped out'
+          on 12/15 and then sold at its real bid for +7%. Now a stop that only an estimate says is hit fetches a real
+          quote first and goes by its midpoint.
+        - at the 9:31 open on 12/11 BAC 48.5C sold at a $0.01 placeholder bid (-98%). Now, while the bid is under
+          half the midpoint, the stop waits for a real buyer, up to STUB_WAIT_MIN minutes (expiry still sells).
+        Contracts with no real listing (or no login) keep the old behaviour. Also notes which stop sold, and why."""
+        waits = self.__dict__.setdefault("_stub_wait", {})
+        basis = "estimated price"
+        if o and o.get("symbol") and self.client:
+            q_ = self.opt_quotes.get(o["symbol"])
+            fresh = bool(q_ and time.time() - q_[2] < 180 and q_[0] > 0 and q_[1] > 0)
+            rq = self.real_quote(o, fetch=not fresh)
+            if rq and rq[1] > 0:
+                bid, ask = rq
+                mid = (max(0.0, bid) + ask) / 2
+                cost1 = self.cost.get(c, 0) / qty if qty else 0
+                if cost1 > 0 and mid > 0:
+                    r = mid * E.CONTRACT / cost1 - 1
+                    basis = "quote's midpoint"
+                    if r > -need:
+                        waits.pop(c, None)
+                        return False  # the estimate said stop, the real quote doesn't
+                    if bid < self.STUB_BID * mid:
+                        t0 = waits.setdefault(c, time.time())
+                        if time.time() - t0 < self.STUB_WAIT_MIN * 60:
+                            if not getattr(self, "_stub_said", {}).get(c):
+                                self.__dict__.setdefault("_stub_said", {})[c] = True
+                                self.write(f"{self.contract_label(c)} hit its safety stop, but its bid (${bid:.2f}) is "
+                                           f"under half its midpoint (${mid:.2f}): waiting up to {self.STUB_WAIT_MIN} "
+                                           f"min for a real buyer before selling.", "warn")
+                            return False
+        waits.pop(c, None)
+        getattr(self, "_stub_said", {}).pop(c, None)
+        self.pending_detail[c] = f"Safety stop: down {-r * 100:.0f}% by its {basis}, past {whose}."
+        return True
 
     def check_daily(self):
         today, eq = date.today(), self.equity()

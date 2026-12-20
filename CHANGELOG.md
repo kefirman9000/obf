@@ -10,6 +10,19 @@
 
 
 
+## 1.50.3
+From the 12/19 report:
+- **Fix: a safety stop could fire on an estimated price.** When a contract's real quote was more than 3 minutes old,
+  the stop judged the Black-Scholes estimate instead: on 12/15 NFLX 56P was "stopped out" and then sold at its real
+  bid for +7%. A stop that only the estimate says is hit now fetches a real quote first and goes by its midpoint.
+  Contracts with no real listing (or no login) work as before.
+- **Fix: stops sold into placeholder bids at the open.** On 12/11 at 9:31 BAC 48.5C sold at a $0.01 bid (-98%). While a
+  contract's bid is under half its midpoint, a stop now waits up to 15 minutes for a real buyer (it says so once in the
+  log); after that it sells anyway, and expiry still sells right away.
+- **Stop sales say which stop sold them.** They all read "Your account's safety stop was hit", though with "let the
+  winning bots set the Safety stop" on, the stop is the bots' learned level (10-33% lately), not your 70%. The trade's
+  detail now gives the loss, whether it was read from a quote or an estimate, and whose stop it was.
+
 ## 1.50.2
 From the 12/08 report:
 - **Fix: weekends swung the market's implied volatility nearly 2x.** The quote reader took a ticker's volatility from
