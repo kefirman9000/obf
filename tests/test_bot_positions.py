@@ -59,6 +59,7 @@ def test_a_restarted_farm_still_knows_its_prices():
     assert t2.last_px == t.last_px and t2.last_px
     v2 = next(v for v in t2.vars for q in v.sim.pos.values() if q > 0)
     c = next(c for c, q in v2.sim.pos.items() if q > 0)
+    v2.sim.now = v2.sim.opt[c]["t0"]  # (the test's market is in the past: by today's clock its contracts have expired)
     assert v2.sim.value_of(c, t2.last_px[c]) > 0  # an open contract is worth something, not $0
 
 

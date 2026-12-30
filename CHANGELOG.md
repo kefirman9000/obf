@@ -10,6 +10,22 @@
 
 
 
+## 1.51.0
+Three changes to how money is risked, from the 12/29 report. The last two have settings:
+- **The account's safety stop takes a second look right after the open.** On 12/11 at 9:31 a BAC call worth roughly
+  $20-30 was sold at $1 on one quote. In the first 15 minutes after the open the loss must now still be there a minute
+  later, on a quote with a sane bid/ask gap; after 5 minutes it sells whatever the quotes look like. The rest of the day
+  stops sell at once, as before. Scalps keep their own stops.
+- **Flat overnight (on by default).** Contracts held overnight averaged -14% a trade since 12/08, those sold the same
+  day -1.4%. Bots now sell in the last 15 minutes unless they chose to hold overnight, so the farm keeps learning which
+  pays. The account sells a bot's contract in the last 10 minutes unless a proven bot that holds overnight backs it, and
+  opens nothing on a signal in the last 20 (scalps have their own rule). Contracts you bought yourself, kamikazes and
+  the slow farm are exempt. LIVE under $25,000 the day-trade guard goes first. Contracts held from before are sold at
+  the first close. (Settings > Flat overnight)
+- **Loss pause (25% by default).** Once the account is down that much from its starting money, the bots open nothing new
+  with it until the coin-flip check says the farm's picks beat chance. Open contracts keep their stops, your own trades
+  still work, and the farm keeps training. (Settings > Loss pause; 0 = off)
+
 ## 1.50.3
 From the 12/29 report:
 - **Fix: the volatility smile jumped between its limits and re-priced held contracts.** Strikes away from the money are

@@ -97,6 +97,7 @@ def test_legends_file_round_trip(tmp_path, monkeypatch):
     t, _ = farm()
     _make_legend(t)
     t.sweep_legends()
+    t.legends = t.legends[:1]  # (the farm may have made another of its own)
     assert E.save_legends(t.legends) == 1 and E.save_legends(t.legends) == 1
     back = E.load_legends()
     assert back[0]["id"] == t.legends[0]["id"]

@@ -140,6 +140,13 @@ SETTING_GROUPS = [
                          "Safety stops still sell at any time (0 = off)", float),
         ("daily_loss", "Daily loss limit: stop trading for the rest of the day if the account falls this % since "
                        "midnight. Open contracts are kept, not sold (0 = off). The TODAY tile shows how close you are", float),
+        ("loss_pause", "Loss pause: once the account is down this % from its starting money, the bots open nothing new with "
+                       "it until the coin-flip check says the farm's picks beat chance. Contracts it holds keep their "
+                       "stops, your own trades still work, and the farm keeps training. Example: 25 (0 = off)", float),
+        ("flat_overnight", "Flat overnight: bots sell before the close unless they chose to hold overnight, and the account "
+                           "keeps a bot's contract overnight only when a proven bot that holds overnight backs it. "
+                           "Contracts you bought yourself, kamikazes and the slow farm are exempt. LIVE under $25,000 the "
+                           "day-trade guard goes first", bool),
         *LIMIT_SETTINGS,
         *NAV_SETTINGS,
         *FILL_SETTINGS,
@@ -471,7 +478,8 @@ REASON_TEXT = {"bot-test": "bot's own test trade", "signal": "strategy signal", 
                "manual": "you sold by hand", "add-on": "adding to a winning strategy's position",
                "trailing-stop": "trailing stop (fell from its high)", "manual buy": "you bought by hand",
                "expiry": "close to expiry", "slow farm": "slow farm's winners agreed",
-               "scalp-time": "scalp held as long as the scalpers allow", "scalp-flat": "scalp closed before the bell"}
+               "scalp-time": "scalp held as long as the scalpers allow", "scalp-flat": "scalp closed before the bell",
+               "overnight": "not held overnight"}
 MOOD_TEXT = {"trending up": "Trending up", "trending down": "Trending down", "choppy": "Choppy (back and forth)",
              "quiet": "Quiet", "unknown": "-"}
 
@@ -10857,6 +10865,43 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                     src[i] = "bots"
         return stop, take, src
 
+    def loss_paused(self):
+        """Is the account down past 'loss_pause' while the farm's picks don't beat coin flips yet? In the 12/29 report it
+        had lost 71% following bots that couldn't be told from chance. Says so in the log once every 2 hours."""
+        lim = float(self.settings.get("loss_pause", 0) or 0)
+        if lim <= 0 or self.start_cash <= 0:
+            return False
+        down = (1 - self.equity() / self.start_cash) * 100
+        if down < lim:
+            return False
+        t = self.tourn
+        if t is not None and hasattr(t, "control_check") and t.control_check().get("verdict") == "beats":
+            return False
+        if time.time() - getattr(self, "_loss_note", 0) > 7200:
+            self._loss_note = time.time()
+            self.write(f"Loss pause: the account is down {down:.0f}% from its start, so the bots open nothing new with it until "
+                       "the coin-flip check says their picks beat chance. The farm keeps training. (Settings > Loss pause)", "warn")
+        return True
+
+    def overnight_ok(self, c):
+        """May the account keep this contract overnight? Yes when it isn't the farm's, or a proven bot that chose to hold
+        overnight is behind it."""
+        backers = self.bot_alloc.get(c) or {}
+        if not backers or self.tourn is None:
+            return True
+        return any(v.uid in backers and (v.traits or {}).get("night") == 1 for v in self.tourn.proven_bots())
+
+    def stop_ready(self, c, o, quote):
+        """The account's safety stop on c is hit: sell now? (right after the open it takes a second look: stop_confirmed)"""
+        seen = self.__dict__.setdefault("_stop_seen", {})
+        now = time.time()
+        if now - seen.get(c, 0) > 2 * E.STOP_LATEST_S:
+            seen[c] = now
+        ok = E.stop_confirmed(seen[c], now, quote, bool(o and o.get("symbol") and self.client))
+        if ok:
+            seen.pop(c, None)
+        return ok
+
     def risk_checks(self):
         """Safety stop / lock-in profit / trailing stop on each contract's own value, and every contract is closed
         the day before it expires."""
@@ -10875,6 +10920,10 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
             sc = (o or {}).get("scalp")
             if sc and E.minutes_to_close(time.time()) <= sc.get("flatby", 15):
                 self.sell(c, self.last.get(tick_of(c), 0), "scalp-flat")  # scalps are never held overnight
+                continue
+            if (o and not sc and self.settings.get("flat_overnight", True) and self.hours_open()
+                    and 0 < E.minutes_to_close(time.time()) <= 10 and not self.overnight_ok(c)):
+                self.sell(c, self.last.get(tick_of(c), 0), "overnight")
                 continue
             val = self.position_price(c)
             if val <= 0:
@@ -10898,8 +10947,12 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                 elif trail > 0 and bid_val is not None and bid_val <= self.high[c] * (1 - trail):
                     self.sell(c, self.last.get(tick_of(c), 0), "trailing-stop")
                 continue
-            if stop > 0 and r <= -stop and (not E.opening_calm(time.time()) or r <= -E.deep_stop(stop * 100) / 100):
-                self.sell(c, self.last.get(tick_of(c), 0), "stop-loss")
+            hit = stop > 0 and r <= -stop and (not E.opening_calm(time.time()) or r <= -E.deep_stop(stop * 100) / 100)
+            if not hit:
+                self.__dict__.setdefault("_stop_seen", {}).pop(c, None)
+            if hit:
+                if self.stop_ready(c, o, rq):
+                    self.sell(c, self.last.get(tick_of(c), 0), "stop-loss")
             elif take > 0 and rg is not None and rg >= take:
                 self.sell(c, self.last.get(tick_of(c), 0), "take-profit")
             elif trail > 0 and bid_val is not None and bid_val <= self.high[c] * (1 - trail):
@@ -11008,6 +11061,11 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
         mode = int(g.get("omode", 3) or 3)
         if (typ == "call" and mode == 2) or (typ == "put" and mode == 1):
             return
+        if reason != "manual buy" and self.loss_paused():
+            return
+        if reason == "signal" and not g.get("_scalp") and self.settings.get("flat_overnight", True) \
+                and 0 < E.minutes_to_close(time.time()) <= 20:
+            return  # (it would most likely be sold again within minutes)
         spend = self.group_room(c, typ, self.trade_size(c, mult))
         if spend <= 0:
             return

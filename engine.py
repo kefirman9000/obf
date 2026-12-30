@@ -1629,6 +1629,7 @@ def opening_rush(ts, within=OPEN_SETTLE_MIN):
 
 
 OPEN_CALM = [5]  # minutes after the open when safety stops (short of a deep loss) and time-decay/volatility exits wait
+FLAT_OVERNIGHT = [True]  # bots go flat before the close unless they chose to hold overnight (Settings: 'flat_overnight')
 MIN_HOLD = [60]  # minutes a contract is held before anything but a deep loss, a profit target or the close sells it
 
 
@@ -1641,6 +1642,44 @@ def too_young(sim, c, tr):
         return False
     t0, now = (getattr(sim, "opt", {}).get(c) or {}).get("t0"), getattr(sim, "now", None)
     return bool(t0 and now and now - t0 < MIN_HOLD[0] * 60)
+
+
+def goes_flat(tr, times=None):
+    """True for a bot that sells before the close: its own choice ('night' 2), or the farm's default for a bot that made
+    none. In the 12/29 report contracts held overnight averaged -14% a trade, sold the same day -1.4%. Bots that chose
+    to hold ('night' 1) still do, on their own pretend money, so the farm keeps learning which pays. Kamikazes are exempt,
+    and so are farms on candles of 30 minutes or more (the slow farm: holding for days is its whole idea)."""
+    if tr.get("night"):
+        return tr["night"] == 2
+    if not FLAT_OVERNIGHT[0] or tr.get("kami"):
+        return False
+    gaps = [times[i] - times[i - 1] for i in range(max(1, len(times) - 5), len(times))] if times is not None else []
+    return not gaps or min(gaps) < 1800
+
+
+STOP_CALM_MIN = 15   # minutes after the open when the account's safety stop asks for a second look (stop_confirmed)
+STOP_AGAIN_S = 60    # ...at least this long after the first
+STOP_LATEST_S = 300  # ...and it sells anyway after this long, however bad the quotes
+STOP_MAX_GAP = 0.4   # a bid/ask gap over this share of the middle price says little about what a contract is worth
+
+
+def stop_confirmed(first, now, quote, real):
+    """May the account's safety stop sell now? Right after the open one bad quote isn't enough: on 12/11 at 9:31 a BAC
+    call worth roughly $20-30 was sold at $1. In the first STOP_CALM_MIN minutes the loss must still be there
+    STOP_AGAIN_S later on a quote with a sane gap; after STOP_LATEST_S it sells whatever the quotes look like.
+    first: when the loss was first seen (None: just now); quote: (bid, ask) or None; real: is it a listed contract?"""
+    if not 0 <= minutes_since_open(now) < STOP_CALM_MIN:
+        return True
+    waited = now - (now if first is None else first)
+    if waited >= STOP_LATEST_S:
+        return True
+    if waited < STOP_AGAIN_S:
+        return False
+    if not real:
+        return True
+    if not quote or quote[0] <= 0 or quote[1] < quote[0]:
+        return False
+    return (quote[1] - quote[0]) / ((quote[0] + quote[1]) / 2) <= STOP_MAX_GAP
 
 
 def deep_stop(sl):
@@ -1766,6 +1805,9 @@ DEFAULT_SETTINGS = {
     "max_otm": 10.0,             # farthest out of the money any bot or the account buys (%); bots learn their own limit under it
     "open_calm": 5,              # minutes after the open when stops wait unless the loss is deep (0 = off)
     "min_hold": 60,              # minutes a bot holds a contract before its signals, trailing stop or time limit may sell
+    "flat_overnight": True,      # sell before the close unless a bot chose to hold overnight (the account: a proven one)
+    "loss_pause": 25.0,          # the account opens nothing new once it's down this % from its start, until the farm's
+                                 # picks beat coin flips (0 = off)
     "overlord": True,            # one model learns from every kind of bot's signals (watch and report only, for now)
     "controls": True,            # coin-flip control bots run beside the farm (outside it), to see if its picks beat chance
     "signal_school": True,       # bots skip signals whose graded move can't pay for the contract (half the farm)
@@ -2612,6 +2654,7 @@ def tournament_opts(settings):
         MIN_HOLD[0] = max(0, min(390, int(settings.get("min_hold", 60))))
     except (TypeError, ValueError):
         MIN_HOLD[0] = 60
+    FLAT_OVERNIGHT[0] = bool(settings.get("flat_overnight", True))
     try:
         MIN_DTE = max(0, min(60, int(settings.get("min_dte", 7))))
     except (TypeError, ValueError):
@@ -3904,7 +3947,8 @@ def bot_step(v, closes, n, coins, extra=None):
                     why = "expiry"
                 elif tr.get("flatby") and minutes_to_close(sim.now) <= tr["flatby"]:
                     why = "flat"  # scalpers never hold into the close
-                elif tr.get("night") == 2 and not tr.get("flatby") and minutes_to_close(sim.now) <= 15:
+                elif not tr.get("flatby") and minutes_to_close(sim.now) <= 15 and \
+                        goes_flat(tr, ((extra or {}).get(c) or {}).get("t")):
                     why = "eod"  # this bot doesn't hold overnight
             k_ = 1.0
             if tr.get("adapt") and n % v.tf == 0:  # adaptive stops: scaled by today's swing vs this bot's usual swing
@@ -4043,8 +4087,9 @@ def bot_step(v, closes, n, coins, extra=None):
                 typ_ = ((sim.opt.get(c) or {}).get("type") if opt else "call")
                 if (s == "sell" and typ_ == "call") or (s == "buy" and typ_ == "put"):
                     s = None  # holds overnight: its signals don't sell it this close to the close (stops still do)
-            if s and tr.get("night") == 2 and sim.pos.get(c, 0) <= 0 and getattr(sim, "now", None) \
-                    and minutes_to_close(sim.now) <= 20:
+            if s and sim.pos.get(c, 0) <= 0 and getattr(sim, "now", None) and minutes_to_close(sim.now) <= 20 \
+                    and (tr.get("night") == 2 or (opt and not tr.get("flatby")
+                                                  and goes_flat(tr, ((extra or {}).get(c) or {}).get("t")))):
                 s = None  # flat before the close: nothing new this late (it would have to be sold right away)
             elif s == "sell" and tr.get("minhold") and n - v.since.get(c, n) < tr["minhold"] * v.tf:
                 s = None  # this bot holds for a while before its strategy may sell (its stops still work)
