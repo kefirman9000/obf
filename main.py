@@ -17240,7 +17240,9 @@ class App(FarmAppMixin, FillCheckMixin, NavMixin):
                 messagebox.showinfo("Re-pick tickers", "Start a Wildcard session first: the bots pick tickers for a running farm.")
             return
         self._rotating = True
-        size = self.equity() * float(self.settings.get("trade_pct", 10)) / 100
+        # what the bots and the account really spend a trade: a share of the starting cash. It was a share of what's left,
+        # so on 12/29, with $291 of $1,000 left, tickers were judged by a $29 trade while the bots made $100 ones
+        size = self.start_cash * float(self.settings.get("trade_pct", 10)) / 100
         cur = list(self.session_coins)
         held = {tick_of(k) for k, q in self.pos.items() if q > 0} | {tick_of(k) for k in self.pending}
 

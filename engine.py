@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from farmcore import (  # noqa: F401  shared with the other bot farm apps (see farmcore.py)
     FarmMixin,
@@ -1556,6 +1556,38 @@ def half_day(d):
     return False
 
 
+def _easter(y):
+    """Easter Sunday of year y (the Gregorian calendar's rule)."""
+    a, b, c = y % 19, y // 100, y % 100
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    k = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    m = (a + 11 * h + 22 * k) // 451
+    return date(y, (h + k - 7 * m + 114) // 31, (h + k - 7 * m + 114) % 31 + 1)
+
+
+def market_holiday(d):
+    """True on a weekday the US stock market is closed for a yearly holiday (d: a date). One-off closings aren't known."""
+    wd, md, nth = d.weekday(), (d.month, d.day), (d.day - 1) // 7 + 1
+    if wd == 0 and (d.month, nth) in ((1, 3), (2, 3), (9, 1)):  # Martin Luther King, Presidents' and Labor Day
+        return True
+    if wd == 0 and d.month == 5 and d.day > 24:  # Memorial Day
+        return True
+    if wd == 3 and d.month == 11 and nth == 4:  # Thanksgiving
+        return True
+    if wd == 4 and d == _easter(d.year) - timedelta(days=2):  # Good Friday
+        return True
+    fixed = [(1, 1), (7, 4), (12, 25)] + ([(6, 19)] if d.year >= 2022 else [])
+    if wd < 5 and md in fixed:
+        return True
+    if wd == 0:  # a Sunday holiday is kept on Monday
+        p = d - timedelta(days=1)
+        return (p.month, p.day) in fixed
+    if wd == 4:  # a Saturday one on Friday (not New Year's: December 31 stays open)
+        p = d + timedelta(days=1)
+        return (p.month, p.day) in fixed and (p.month, p.day) != (1, 1)
+    return False
+
+
 def close_hour(ny):
     """The hour (New York) the regular session ends on that day: 16, or 13 on a half day."""
     return 13 if half_day(ny) else 16
@@ -1969,6 +2001,7 @@ def set_iv(c, ivs, now=None):
 _VOL_CACHE = {}
 SKEW_FIT = {}             # underlying -> [down, up, when]: the volatility smile measured on the live option chain
 SKEW_DEFAULT = (2.5, 0.8)  # a typical stock's smile, until its own chain is read
+SKEW_STEP = 0.5           # how far each side of a known smile may move an hour (at 8% out: about 4% of the volatility)
 _SKEW_LOADED = [False]
 
 
@@ -2005,16 +2038,25 @@ def smile(c, K, S):
     return min(2.2, max(0.7, m))
 
 
-def learn_skew(c, rows, S):
-    """Measures the ticker's volatility smile from its live chain: implied volatility at each strike vs the one
-    nearest the money, on the nearest expiry that's 2+ days out and has quotes on both sides. Saved for restarts."""
+def _skew_step(old, new, share):
+    """old moved toward new, at most SKEW_STEP x share."""
+    return min(max(new, old - SKEW_STEP * share), old + SKEW_STEP * share)
+
+
+def learn_skew(c, rows, S, now=None):
+    """Measures the ticker's volatility smile from its live chain: implied volatility at each strike vs the one nearest
+    the money, over every expiry IV_MIN_DAYS or more out (like the contracts the bots hold) with quotes on both sides.
+    Saved for restarts. Like the volatility itself (set_iv), a known smile is kept for the first IV_OPEN_WAIT minutes
+    after the open and moves at most SKEW_STEP an hour, however many readers update it. Each reading used to replace
+    it outright, and one chain's few strikes are noisy: on 12/14 IWM's call side went from -1 to 4 (its limits) in two
+    minutes, so a 285 call bought at $8.82 sold at $40.39 while IWM and its volatility both slipped, and on 12/21 NFLX
+    57 puts went from $5.19 to $30.21 in one."""
     if not S or S <= 0:
         return None
-    now = time.time()
-    good = [r for r in rows if r.get("iv") and float(r["iv"]) > 0 and r.get("K") and r.get("exp", 0) - now > 2 * 86400
-            and abs(math.log(r["K"] / S)) < 0.25]
-    if len(good) < 8:
-        return None
+    now = now or time.time()
+    good = [r for r in rows if r.get("iv") and float(r["iv"]) > 0 and r.get("K")
+            and r.get("exp", 0) - now > IV_MIN_DAYS * 86400 and abs(math.log(r["K"] / S)) < 0.25]
+    dn, up = [], []
     for exp in sorted({r["exp"] for r in good}):
         rs = [r for r in good if r["exp"] == exp]
         if len(rs) < 8:
@@ -2025,20 +2067,28 @@ def learn_skew(c, rows, S):
         if not atm:
             continue
         base = sorted(atm)[len(atm) // 2]
-        dn = [(float(r["iv"]) / base - 1) / -math.log(r["K"] / S) for r in rs if math.log(r["K"] / S) < -0.03]
-        up = [(float(r["iv"]) / base - 1) / math.log(r["K"] / S) for r in rs if math.log(r["K"] / S) > 0.03]
-        if len(dn) < 2 and len(up) < 2:
-            continue
-        med = lambda xs, d: sorted(xs)[len(xs) // 2] if len(xs) >= 2 else d
-        _load_skew()
-        SKEW_FIT[c] = [round(min(6.0, max(0.0, med(dn, SKEW_DEFAULT[0]))), 3),
-                       round(min(4.0, max(-1.0, med(up, SKEW_DEFAULT[1]))), 3), now]
-        try:
-            save_json(_skew_path(), SKEW_FIT)
-        except Exception:
-            note_error("learn_skew")
-        return SKEW_FIT[c]
-    return None
+        dn += [(float(r["iv"]) / base - 1) / -math.log(r["K"] / S) for r in rs if math.log(r["K"] / S) < -0.03]
+        up += [(float(r["iv"]) / base - 1) / math.log(r["K"] / S) for r in rs if math.log(r["K"] / S) > 0.03]
+    if len(dn) < 2 and len(up) < 2:
+        return None
+    _load_skew()
+    old = SKEW_FIT.get(c)
+    if old and 0 <= minutes_since_open(now) < IV_OPEN_WAIT:
+        return old  # (the opening's quotes: keep what was known)
+    med = lambda xs, d: sorted(xs)[len(xs) // 2] if len(xs) >= 2 else d
+    was = old or SKEW_DEFAULT  # (a side without enough strikes this time keeps what it had)
+    d_, u_ = min(6.0, max(0.0, med(dn, was[0]))), min(4.0, max(-1.0, med(up, was[1])))
+    if old:
+        share = min(1.0, max(0.0, (now - float(old[2] if len(old) > 2 else 0)) / IV_STEP_S))
+        if share <= 0:
+            return old
+        d_, u_ = _skew_step(float(old[0]), d_, share), _skew_step(float(old[1]), u_, share)
+    SKEW_FIT[c] = [round(d_, 5), round(u_, 5), now]
+    try:
+        save_json(_skew_path(), SKEW_FIT)
+    except Exception:
+        note_error("learn_skew")
+    return SKEW_FIT[c]
 
 
 def strike_vol(c, K, S, base):
@@ -2264,14 +2314,16 @@ def strike_step(S):
 
 
 def next_expiry(now, dte):
-    """The Friday (4 pm New York, 20:00 UTC) on or after now + dte days, as a timestamp."""
-    t = now + dte * 86400
-    d = datetime.fromtimestamp(t, timezone.utc)
-    ahead = (4 - d.weekday()) % 7
-    fri = (d + timedelta(days=ahead)).replace(hour=20, minute=0, second=0, microsecond=0)
-    if fri.timestamp() <= now + 3600:
+    """The Friday (4 pm New York, 20:00 UTC) on or after now + dte days, as a timestamp; the Thursday when the market is
+    closed that Friday, like the real contracts. (12/25/2026 and 1/1/2027 are Fridays: bots bought contracts that don't
+    exist, and two were held through Christmas Eve's early close and expired at $0 on a day nothing trades.)"""
+    d = datetime.fromtimestamp(now + dte * 86400, timezone.utc)
+    fri = (d + timedelta(days=(4 - d.weekday()) % 7)).replace(hour=20, minute=0, second=0, microsecond=0)
+    while True:
+        exp = fri - timedelta(days=1) if market_holiday(fri.date()) else fri
+        if exp.timestamp() > now + 3600:
+            return exp.timestamp()
         fri += timedelta(days=7)
-    return fri.timestamp()
 
 
 def occ_symbol(under, exp_ts, typ, K):

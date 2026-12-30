@@ -10,6 +10,23 @@
 
 
 
+## 1.50.3
+From the 12/29 report:
+- **Fix: the volatility smile jumped between its limits and re-priced held contracts.** Strikes away from the money are
+  priced with the ticker's own smile, measured on its live chain, and every reading replaced the last one outright. One
+  chain's few strikes are noisy: on 12/14 IWM's call side went from -1 to 4 in two minutes and a 285 call bought at
+  $8.82 sold at $40.39 (+354%) with IWM lower; on 12/21 an NFLX 57 put "made" +476% in one minute. It cut both ways
+  (-90% safety stops with the stock still), and it reached the account: on 12/15 its safety stop sold an NFLX put that
+  was up $7.83. Of 385 round trips since 12/08 that could be checked, 130 had it move by more than 1 while they were
+  held. Now, like the volatility itself, the smile is read from expiries a week or more out (all of them, not just the
+  nearest), kept for the first 20 minutes after the open, and moves a little at a time (at 8% out, about 4% of the
+  volatility an hour).
+- **Fix: bots bought contracts that expire on a market holiday.** 12/25/2026 and 1/1/2027 are Fridays: Practice's
+  contracts expired then, but the real ones expire the Thursday before. Two were held through Christmas Eve's early
+  close and expired at $0. The app now knows the market's yearly holidays when it picks an expiry.
+- **Fix: ticker rotation judged contracts by the wrong trade size.** It used 10% of the cash that's left, while the bots
+  and the account spend 10% of the starting cash: with $291 of $1,000 left, tickers were picked for a $29 trade.
+
 ## 1.50.2
 From the 12/08 report:
 - **Fix: weekends swung the market's implied volatility nearly 2x.** The quote reader took a ticker's volatility from

@@ -25,7 +25,7 @@ def test_smile_prices_far_puts_dearer():
 
 def test_learn_skew_from_chain():
     S, now = 100.0, E.time.time()
-    exp = now + 7 * 86400
+    exp = now + 8 * 86400  # (a week or more out: shorter ones aren't read since 1.50.3)
     rows = []
     for K in range(80, 121, 2):
         k = E.math.log(K / S)
